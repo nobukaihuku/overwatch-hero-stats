@@ -15,7 +15,7 @@ concurrency:
 jobs:
   fetch:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 180
     env:
       STATS_FETCH_DELAY_MS: "1000"   # 公式サイトへの礼儀: 1req/秒
       STATS_OUT_DIR: "hero-stats"    # このリポジトリでは hero-stats/ に出力
@@ -24,21 +24,29 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: "24.22.1"
+      - name: Verify target ref is a branch
+        run: |
+          if [ "${GITHUB_REF_TYPE:-}" != "branch" ] || [ -z "${GITHUB_REF_NAME:-}" ]; then
+            echo "::error::スナップショットの保存先はbranch refのみ対応しています。"
+            exit 1
+          fi
       - name: Fetch hero stats
         run: npm run stats:fetch
       - name: Commit snapshot if changed
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add hero-stats/
+          git add -- 'hero-stats/*.json'
           if git diff --staged --quiet; then
             echo "差分なし — コミットをスキップ"
           else
-            if [ "${GITHUB_REF_TYPE:-}" != "branch" ]; then
-              echo "::error::スナップショットの保存先はbranch refのみ対応しています。"
-              exit 1
+            snapshot_file="$(git diff --staged --name-only -- 'hero-stats/*.json' | tail -n 1)"
+            if [ -n "$snapshot_file" ]; then
+              snapshot_date="$(basename "${snapshot_file%.json}")"
+            else
+              snapshot_date="$(date -u +%Y-%m-%d)"
             fi
-            git commit -m "chore(stats): hero stats snapshot $(date -u +%Y-%m-%d)"
+            git commit -m "chore(stats): hero stats snapshot ${snapshot_date}"
             # schedule は main、workflow_dispatch は選択された ref へ戻す。
             # 収集中の同一ブランチへのpush競合は、rebaseを中断・復旧して最大3回リトライする。
             branch="${GITHUB_REF_NAME:?GITHUB_REF_NAME is required}"

@@ -44,18 +44,31 @@
 //       npm run stats:fetch -- --dry --limit=5 --delay-ms=0  (短い検証用)
 //       npm run stats:fetch -- --pretty  (読みやすい整形JSONで保存)
 
-import { writeFileSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
+import { writeFileSync, mkdirSync, readFileSync, readdirSync, statSync, renameSync, rmSync } from "node:fs";
 import { resolve, dirname, basename } from "node:path";
 import { fileURLToPath } from "node:url";
 
+function isDirectory(path) {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, "..");
-// 出力先。既定はサイトrepo構成 (src/data/hero-stats)。
-// hero-stats データリポジトリ側ではワークフローが STATS_OUT_DIR=hero-stats を渡す
-// (このスクリプトをそのまま再利用できるようにするため)。
-const OUT_DIR = process.env.STATS_OUT_DIR
-  ? resolve(process.env.STATS_OUT_DIR)
-  : resolve(ROOT, "src/data/hero-stats");
+// 出力先。STATS_OUT_DIR があればそれを使う。無ければ、スクリプトと同じ階層に hero-stats/ がある
+// データリポジトリ構成ではそこへ、それ以外 (サイトrepoの scripts/ 配置) は src/data/hero-stats へ出力する。
+// (データリポジトリで env 無しに実行すると、リポジトリ外の ../src/data/hero-stats に書き出し、
+//  重複排除や前回比の品質チェックも効かなくなっていたため。)
+const COLOCATED_OUT_DIR = resolve(__dirname, "hero-stats");
+const CONFIGURED_OUT_DIR = process.env.STATS_OUT_DIR?.trim();
+const OUT_DIR = CONFIGURED_OUT_DIR
+  ? resolve(CONFIGURED_OUT_DIR)
+  : isDirectory(COLOCATED_OUT_DIR)
+    ? COLOCATED_OUT_DIR
+    : resolve(ROOT, "src/data/hero-stats");
 
 const BASE = "https://overwatch.blizzard.com/ja-jp/rates/";
 const DATA_ENDPOINT = "https://overwatch.blizzard.com/ja-jp/rates/data/";
@@ -130,37 +143,80 @@ for (const input of INPUTS)
         for (const tier of tiers)
           FILTERS.push({ input, map, region, role: ROLE, rq, tier });
 
-const DEFAULT_DELAY_MS = Number.parseInt(process.env.STATS_FETCH_DELAY_MS ?? "1000", 10);
-const FETCH_TIMEOUT_MS = (() => {
-  const value = Number.parseInt(process.env.STATS_FETCH_TIMEOUT_MS ?? "15000", 10);
-  if (!Number.isFinite(value) || value <= 0) {
-    throw new Error("STATS_FETCH_TIMEOUT_MS must be a positive integer.");
+// Node.js の setTimeout は 32bit 符号付き整数上限 (2^31 - 1) を超えると 1ms に丸められるため上限を検証する。
+const MAX_TIMER_MS = 2_147_483_647;
+
+function parseBoundedInt(raw, { name, min = 0, max = Number.MAX_SAFE_INTEGER, description }) {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`${name} must be ${description}.`);
+  }
+  const value = Number(trimmed);
+  if (!Number.isSafeInteger(value) || value < min || value > max) {
+    throw new Error(`${name} must be ${description}.`);
   }
   return value;
-})();
+}
+
+const DEFAULT_DELAY_MS = parseBoundedInt(process.env.STATS_FETCH_DELAY_MS ?? "1000", {
+  name: "STATS_FETCH_DELAY_MS",
+  min: 0,
+  max: MAX_TIMER_MS,
+  description: "a non-negative integer",
+});
+const FETCH_TIMEOUT_MS = parseBoundedInt(process.env.STATS_FETCH_TIMEOUT_MS ?? "15000", {
+  name: "STATS_FETCH_TIMEOUT_MS",
+  min: 1,
+  max: MAX_TIMER_MS,
+  description: "a positive integer",
+});
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-function readOptionValue(name) {
-  const prefix = `--${name}=`;
-  const arg = process.argv.find((value) => value.startsWith(prefix));
-  return arg ? arg.slice(prefix.length) : null;
-}
+function parseCliArgs(argv) {
+  let dry = false;
+  let pretty = false;
+  let limit = FILTERS.length;
+  let delayMs = DEFAULT_DELAY_MS;
 
-function readNonNegativeIntOption(name, fallback) {
-  const raw = readOptionValue(name);
-  if (raw === null) return fallback;
-  const parsed = Number.parseInt(raw, 10);
-  if (!Number.isFinite(parsed) || parsed < 0) {
-    throw new Error(`--${name} must be a non-negative integer.`);
+  for (const arg of argv) {
+    if (arg === "--dry") {
+      dry = true;
+    } else if (arg === "--pretty") {
+      pretty = true;
+    } else if (arg.startsWith("--limit=")) {
+      limit = parseBoundedInt(arg.slice("--limit=".length), {
+        name: "--limit",
+        min: 0,
+        max: Number.MAX_SAFE_INTEGER,
+        description: "a non-negative integer",
+      });
+    } else if (arg.startsWith("--delay-ms=")) {
+      delayMs = parseBoundedInt(arg.slice("--delay-ms=".length), {
+        name: "--delay-ms",
+        min: 0,
+        max: MAX_TIMER_MS,
+        description: "a non-negative integer",
+      });
+    } else {
+      throw new Error(
+        `Unknown CLI option: ${arg} (supported: --dry, --pretty, --limit=<N>, --delay-ms=<N>)`
+      );
+    }
   }
-  return parsed;
+
+  return { dry, pretty, limit, delayMs };
 }
 
 const FILTER_AXES = ["input", "map", "region", "role", "rq", "tier"];
 const QUALITY_METRICS = ["win", "pick", "ban"];
 const MIN_COVERAGE_RATE = 2 / 3;
 const MIN_HERO_COVERAGE_RATE = 2 / 3;
+const MID_RUN_RQ_REPROBE_STREAK = 3;
+const MAX_RETRY_AFTER_MS = 60_000;
+// 15秒タイムアウトが60回連続 (= 15分以上一切応答なし) なら公式メンテ/全面障害とみなし、
+// Actions の長時間ハングを防ぐため早期中断する。
+const MAX_CONSECUTIVE_TIMEOUTS = 60;
 
 class OfficialFilterSelectionError extends Error {
   constructor(message) {
@@ -178,10 +234,11 @@ class OfficialFilterSelectionMissingError extends OfficialFilterSelectionError {
 }
 
 class OfficialFilterSelectionMismatchError extends OfficialFilterSelectionError {
-  constructor(message) {
+  constructor(message, mismatchedAxes = []) {
     super(message);
     this.name = "OfficialFilterSelectionMismatchError";
     this.code = "selection-mismatch";
+    this.mismatchedAxes = mismatchedAxes;
   }
 }
 
@@ -194,10 +251,36 @@ class FilterCollectionError extends Error {
   }
 }
 
+class CollectionAbortError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "CollectionAbortError";
+  }
+}
+
+function normalizeError(err) {
+  if (err instanceof Error && Object.isExtensible(err)) return err;
+  const message = err instanceof Error ? err.message : String(err);
+  return new Error(message, err instanceof Error ? { cause: err } : undefined);
+}
+
 function assertOfficialSelection(json, expectedFilter) {
   const selected = json?.rates?.selected;
-  if (!selected || typeof selected !== "object") {
+  if (!selected || typeof selected !== "object" || Array.isArray(selected)) {
     throw new OfficialFilterSelectionMissingError("公式応答に rates.selected がありません。");
+  }
+
+  const missingAxes = FILTER_AXES.filter((axis) => {
+    if (!Object.hasOwn(selected, axis)) return true;
+    const value = selected[axis];
+    if (typeof value === "number") return !Number.isFinite(value);
+    if (typeof value === "string") return value.trim() === "";
+    return true;
+  });
+  if (missingAxes.length > 0) {
+    throw new OfficialFilterSelectionMissingError(
+      `公式応答の rates.selected に必須キーが不足しています (${missingAxes.join(", ")})。`
+    );
   }
 
   const mismatches = FILTER_AXES.filter(
@@ -212,8 +295,20 @@ function assertOfficialSelection(json, expectedFilter) {
     )
     .join("; ");
   throw new OfficialFilterSelectionMismatchError(
-    `公式応答の選択値が要求と不一致です (${details})。この応答は保存しません。`
+    `公式応答の選択値が要求と不一致です (${details})。この応答は保存しません。`,
+    mismatches
   );
+}
+
+function errorCodeOf(err) {
+  if (
+    err instanceof OfficialFilterSelectionMissingError ||
+    err instanceof OfficialFilterSelectionMismatchError ||
+    err instanceof FilterCollectionError
+  ) {
+    return err.code;
+  }
+  return "request";
 }
 
 function toOfficialFilter(filter, officialCompetitiveRq) {
@@ -258,9 +353,13 @@ async function fetchOfficialResponse(
         );
       }
       return { parsed, url, attempts: attempt };
-    } catch (err) {
+    } catch (rawErr) {
+      const err = normalizeError(rawErr);
       err.attempts = attempt;
-      if (selectionMatched) err.officialCompetitiveRq = officialCompetitiveRq;
+      if (!err.url) err.url = url;
+      if (selectionMatched && filter.rq === CANONICAL_COMPETITIVE_RQ) {
+        err.officialCompetitiveRq = officialCompetitiveRq;
+      }
       lastError = err;
       // 選択不一致の再試行は通常フィルタのみ。競技 rq の候補探査では不一致が「候補の棄却」を
       // 意味するため、resolveOfficialCompetitiveResponse は既定(false)のまま呼ぶ。
@@ -269,28 +368,37 @@ async function fetchOfficialResponse(
         (err instanceof OfficialFilterSelectionMismatchError && retrySelectionMismatch);
       const retryableTransport = !(err instanceof OfficialFilterSelectionError);
       if (attempt >= attempts || (!retryableSelection && !retryableTransport)) throw err;
-      if (delayMs > 0) await sleep(Math.min(delayMs, 1000 * attempt));
+      if (delayMs > 0) {
+        const backoffMs = Math.min(delayMs * attempt, Math.max(delayMs, 5000));
+        await sleep(Math.max(backoffMs, err.retryAfterMs ?? 0));
+      }
     }
   }
   throw lastError;
 }
 
-async function resolveOfficialCompetitiveResponse(filter, delayMs) {
+async function resolveOfficialCompetitiveResponse(filter, delayMs, attemptsPerCandidate = 3) {
   const rejected = [];
   let attempts = 0;
   for (let i = 0; i < OFFICIAL_COMPETITIVE_RQ_CANDIDATES.length; i++) {
     const candidate = OFFICIAL_COMPETITIVE_RQ_CANDIDATES[i];
     try {
       const response = await fetchOfficialResponse(filter, candidate, {
-        attempts: 3,
+        attempts: attemptsPerCandidate,
         retryMissingSelection: true,
         delayMs,
       });
       console.log(`公式競技モードを rq=${candidate} で確定`);
       return { ...response, attempts: attempts + response.attempts, officialCompetitiveRq: candidate };
     } catch (err) {
-      attempts += err.attempts;
+      attempts += err.attempts ?? 1;
       err.attempts = attempts;
+      // 先行試行で rates.selected が一致済みなら競技 rq 自体は確定しているため、後続試行の
+      // 一時的な選択不一致で別候補へ切り替えたり全候補棄却扱いにしたりしない。
+      if (err.officialCompetitiveRq) {
+        console.log(`公式競技モードを rq=${err.officialCompetitiveRq} で確定`);
+        throw err;
+      }
       if (err instanceof OfficialFilterSelectionMissingError) throw err;
       if (!(err instanceof OfficialFilterSelectionError)) throw err;
       rejected.push(`rq=${candidate}: ${err.message}`);
@@ -307,6 +415,18 @@ async function resolveOfficialCompetitiveResponse(filter, delayMs) {
   throw error;
 }
 
+function parseRetryAfterMs(headerValue) {
+  if (!headerValue) return null;
+  const trimmed = String(headerValue).trim();
+  if (/^\d+$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    return Number.isFinite(seconds) ? Math.min(Math.max(0, seconds * 1000), MAX_RETRY_AFTER_MS) : null;
+  }
+  const targetMs = Date.parse(trimmed);
+  if (!Number.isFinite(targetMs)) return null;
+  return Math.min(Math.max(0, targetMs - Date.now()), MAX_RETRY_AFTER_MS);
+}
+
 async function fetchJsonOnce(url) {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
@@ -319,12 +439,35 @@ async function fetchJsonOnce(url) {
         "X-Requested-With": "XMLHttpRequest",
       },
     });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    if (!res.ok) {
+      clearTimeout(timeoutId);
+      const retryAfterMs =
+        res.status === 429 || res.status === 503
+          ? parseRetryAfterMs(res.headers?.get?.("retry-after"))
+          : null;
+      res.body?.cancel?.().catch(() => {});
+      const error = new Error(`HTTP ${res.status}`);
+      if (retryAfterMs !== null) error.retryAfterMs = retryAfterMs;
+      throw error;
+    }
     return await res.json();
   } catch (error) {
-    throw controller.signal.aborted
-      ? new Error(`公式API応答待ちが ${FETCH_TIMEOUT_MS}ms を超えました。`)
-      : error;
+    if (controller.signal.aborted) {
+      const timeoutError = new Error(`公式API応答待ちが ${FETCH_TIMEOUT_MS}ms を超えました。`);
+      timeoutError.isTimeout = true;
+      throw timeoutError;
+    }
+    if (error instanceof Error && error.message === "fetch failed" && error.cause) {
+      const causeDetail =
+        typeof error.cause === "object"
+          ? error.cause.code || error.cause.message || String(error.cause)
+          : String(error.cause);
+      if (causeDetail) {
+        const detailed = new Error(`fetch failed (${causeDetail})`, { cause: error.cause });
+        throw detailed;
+      }
+    }
+    throw error;
   } finally {
     clearTimeout(timeoutId);
   }
@@ -332,21 +475,25 @@ async function fetchJsonOnce(url) {
 
 function normNum(value) {
   if (typeof value !== "number" && typeof value !== "string") return null;
-  const text = typeof value === "string" ? value.trim().replace(/%$/, "") : value;
-  if (typeof text === "string" && text.trim() === "") return null;
-  const parsed = Number(text);
-  return Number.isFinite(parsed) && parsed >= 0 && parsed <= 100 ? parsed : null;
+  if (typeof value === "string") {
+    const text = value.trim().replace(/%$/, "").trim();
+    // Number() は "0x10"(=16) や "1e1"(=10) も受け付けるため、非負の10進数値表記だけを許可する。
+    if (!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(text)) return null;
+    value = Number(text);
+  }
+  if (!Number.isFinite(value) || value < 0 || value > 100) return null;
+  return value === 0 ? 0 : value;
 }
 
 // JSON から { slug: {win, pick, ban} } を抽出。出力 shape は既存データと同じ。
 function parseRates(json) {
   const rows = json?.rates?.rates;
-  if (!Array.isArray(rows)) return { heroes: {}, slugCount: 0, rowCount: 0 };
-  const heroes = {};
+  if (!Array.isArray(rows)) return { heroes: Object.create(null), slugCount: 0, rowCount: 0 };
+  const heroes = Object.create(null);
   for (const row of rows) {
-    const slug = row?.id;
+    const slug = typeof row?.id === "string" ? row.id.trim() : "";
     if (!slug) continue;
-    const cells = row.cells ?? {};
+    const cells = row.cells && typeof row.cells === "object" && !Array.isArray(row.cells) ? row.cells : {};
     heroes[slug] = {
       win: normNum(cells.winrate),
       pick: normNum(cells.pickrate),
@@ -364,6 +511,22 @@ function filterKey(filter) {
   return FILTER_AXES.map((axis) => String(filter[axis])).join("|");
 }
 
+const FILTER_ORDER = new Map(FILTERS.map((filter, index) => [filterKey(filter), index]));
+
+function compareCodePoint(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+// 保存順を FILTERS の定義順に揃える。第2パスで回復したフィルタを末尾に push したままだと、
+// 同じデータでも日によって snapshots の並びが変わり、重複排除や後段の差分が壊れるため。
+function sortByFilterOrder(items, getFilter) {
+  const indexOf = (item) => FILTER_ORDER.get(filterKey(getFilter(item))) ?? Number.MAX_SAFE_INTEGER;
+  return [...items].sort((a, b) => {
+    const diff = indexOf(a) - indexOf(b);
+    return diff !== 0 ? diff : compareCodePoint(filterKey(getFilter(a)), filterKey(getFilter(b)));
+  });
+}
+
 function filterFailure(code, message, filter, url = null, attempts = 1) {
   return { filter, url, code, message, attempts };
 }
@@ -371,7 +534,7 @@ function filterFailure(code, message, filter, url = null, attempts = 1) {
 async function fetchFilterSnapshot(filter, officialCompetitiveRq, { attempts, delayMs, resolveCompetitive = false } = {}) {
   let response;
   if (resolveCompetitive) {
-    response = await resolveOfficialCompetitiveResponse(filter, delayMs);
+    response = await resolveOfficialCompetitiveResponse(filter, delayMs, attempts ?? 3);
   } else {
     response = await fetchOfficialResponse(filter, officialCompetitiveRq, {
       attempts,
@@ -517,38 +680,51 @@ function assertCoverage(activeFilters, snapshots) {
   if (coverage.insufficient.length > 10) {
     console.error(`  ... 他 ${coverage.insufficient.length - 10} グループ`);
   }
-  process.exit(1);
+  throw new CollectionAbortError("coverage check failed");
 }
 
-function readPreviousHeroUniverse(previousPath) {
-  if (!previousPath) return new Set();
+function readJsonFile(path) {
+  if (!path) return null;
   try {
-    const previous = JSON.parse(readFileSync(previousPath, "utf8"));
-    return new Set(
-      (previous.snapshots ?? []).flatMap((snapshot) => Object.keys(snapshot.heroes ?? {}))
-    );
-  } catch {
-    return new Set();
+    const parsed = JSON.parse(readFileSync(path, "utf8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      console.warn(`⚠ 直前スナップショット ${basename(path)} の形式が不正なため比較をスキップします。`);
+      return null;
+    }
+    return parsed;
+  } catch (err) {
+    console.warn(`⚠ 直前スナップショット ${basename(path)} を読み込めないため比較をスキップします: ${err.message}`);
+    return null;
   }
 }
 
-function assertHeroAvailability(snapshots, previousPath) {
-  const expectedHeroes = readPreviousHeroUniverse(previousPath);
+function readPreviousHeroUniverse(previousPayload) {
+  if (!previousPayload || !Array.isArray(previousPayload.snapshots)) return new Set();
+  const heroes = new Set();
+  for (const snapshot of previousPayload.snapshots) {
+    if (!snapshot?.heroes || typeof snapshot.heroes !== "object" || Array.isArray(snapshot.heroes)) continue;
+    for (const slug of Object.keys(snapshot.heroes)) heroes.add(slug);
+  }
+  return heroes;
+}
+
+function assertHeroAvailability(snapshots, previousPayload) {
+  const expectedHeroes = readPreviousHeroUniverse(previousPayload);
   if (expectedHeroes.size === 0) return;
   for (const snapshot of snapshots) {
-    const captured = Object.keys(snapshot.heroes).length;
+    const captured = [...expectedHeroes].filter((slug) => Object.hasOwn(snapshot.heroes, slug)).length;
     const minimum = Math.ceil(expectedHeroes.size * MIN_HERO_COVERAGE_RATE);
     if (captured >= minimum) continue;
     console.error(
       `\nヒーロー行の欠損を検知しました: ${filterLabel(snapshot.filters)} は ${captured}/${expectedHeroes.size} 件。` +
         "前回スナップショット比で大きく欠けているため、保存を中断します。"
     );
-    process.exit(1);
+    throw new CollectionAbortError("hero availability check failed");
   }
 }
 
-function collectQuality(snapshots, failures, previousPath, coverage, quarantinedMaps) {
-  const heroUniverse = readPreviousHeroUniverse(previousPath);
+function collectQuality(snapshots, failures, previousPayload, coverage, quarantinedMaps) {
+  const heroUniverse = readPreviousHeroUniverse(previousPayload);
   for (const snapshot of snapshots) {
     for (const slug of Object.keys(snapshot.heroes)) heroUniverse.add(slug);
   }
@@ -559,8 +735,9 @@ function collectQuality(snapshots, failures, previousPath, coverage, quarantined
     const requiredMetrics = snapshot.filters.rq === CANONICAL_QUICK_PLAY_RQ
       ? ["win", "pick"]
       : QUALITY_METRICS;
-    const missingMetrics = {};
-    for (const [slug, values] of Object.entries(snapshot.heroes)) {
+    const missingMetrics = Object.create(null);
+    for (const slug of Object.keys(snapshot.heroes).sort()) {
+      const values = snapshot.heroes[slug];
       const missing = requiredMetrics.filter((metric) => values[metric] == null);
       if (missing.length > 0) missingMetrics[slug] = missing;
     }
@@ -590,6 +767,10 @@ function collectQuality(snapshots, failures, previousPath, coverage, quarantined
   };
 }
 
+function hasAnyNumericMetric(heroes) {
+  return Object.values(heroes).some((h) => h.win != null || h.pick != null || h.ban != null);
+}
+
 function heroesSignature(heroes) {
   return Object.keys(heroes)
     .sort()
@@ -603,6 +784,9 @@ function heroesSignature(heroes) {
 function assertTierAxisNotCollapsed(snapshots) {
   const byGroup = new Map();
   for (const snapshot of snapshots) {
+    // シーズン初日・新マップ直後の低サンプルで全ヒーローが null のスナップショット同士が
+    // 同値になるのは縮退ではないため比較対象から外す (全体が全 null なら BAN率検査で止まる)。
+    if (!hasAnyNumericMetric(snapshot.heroes)) continue;
     const f = snapshot.filters;
     const key = `${f.input}|${f.map}|${f.region}|${f.rq}`;
     if (!byGroup.has(key)) byGroup.set(key, new Map());
@@ -612,21 +796,21 @@ function assertTierAxisNotCollapsed(snapshots) {
   let tierGroups = 0;
   const collapsedExamples = [];
   for (const [key, tiers] of byGroup) {
-    if (tiers.size < 2 || !tiers.has("All")) continue;
+    if (tiers.size < 2) continue;
     tierGroups++;
-    const allSignature = tiers.get("All");
-    const everyTierEqualsAll = [...tiers.values()].every((signature) => signature === allSignature);
-    if (everyTierEqualsAll) collapsedExamples.push(key);
+    const referenceSignature = tiers.get("All") ?? tiers.values().next().value;
+    const everyTierIdentical = [...tiers.values()].every((signature) => signature === referenceSignature);
+    if (everyTierIdentical) collapsedExamples.push(key);
   }
 
   if (collapsedExamples.length > 0) {
     console.error(
-      `\n縮退検知: ${collapsedExamples.length}/${tierGroups} グループでティア変種が All と完全同値。` +
+      `\n縮退検知: ${collapsedExamples.length}/${tierGroups} グループで全ティア変種が完全同値。` +
         " tier軸が反映されていない可能性があるため、保存を中断します。"
     );
     for (const key of collapsedExamples.slice(0, 10)) console.error(`  - ${key}`);
     if (collapsedExamples.length > 10) console.error(`  ... 他 ${collapsedExamples.length - 10} 件`);
-    process.exit(1);
+    throw new CollectionAbortError("tier axis collapsed");
   }
 }
 
@@ -652,11 +836,12 @@ function assertRankedAxisNotCollapsed(snapshots) {
       `\n縮退検知: rq=2 の ${ranked.length - withBan.length}/${ranked.length} フィルタで BAN率が空。` +
         " ランクを要求したのにクイック・プレイの既定ビューが返っている疑いがあるため、保存を中断します。"
     );
-    process.exit(1);
+    throw new CollectionAbortError("ranked ban rate collapsed");
   }
   // (2) rq 軸そのものの一致。同じ input/map/region/tier で rq=2 と rq=0 が同値なら rq が効いていない。
   const byKey = new Map();
   for (const s of snapshots) {
+    if (!hasAnyNumericMetric(s.heroes)) continue;
     const f = s.filters;
     byKey.set(`${f.input}|${f.map}|${f.region}|${f.tier}|${f.rq}`, heroesSignature(s.heroes));
   }
@@ -673,13 +858,13 @@ function assertRankedAxisNotCollapsed(snapshots) {
     );
     for (const key of collapsed.slice(0, 10)) console.error(`  - ${key}`);
     if (collapsed.length > 10) console.error(`  ... 他 ${collapsed.length - 10} 件`);
-    process.exit(1);
+    throw new CollectionAbortError("ranked rq axis collapsed");
   }
 }
 
 // ---------- 重複排除 ----------
-// OUT_DIR にある「保存予定日以外で最新」のスナップショットのパスを返す (無ければ null)。
-function findLatestSnapshotPath(outDir, excludeDate) {
+// OUT_DIR にある「保存予定日より前で最新」のスナップショットのパスを返す (無ければ null)。
+function findLatestSnapshotPath(outDir, targetDate) {
   let files;
   try {
     files = readdirSync(outDir);
@@ -688,46 +873,174 @@ function findLatestSnapshotPath(outDir, excludeDate) {
   }
   const dates = files
     .map((name) => /^(\d{4}-\d{2}-\d{2})\.json$/.exec(name)?.[1])
-    .filter((d) => d && d !== excludeDate)
+    .filter((d) => d && d < targetDate)
     .sort();
   return dates.length > 0 ? resolve(outDir, `${dates[dates.length - 1]}.json`) : null;
 }
 
-// capturedAt を除いて完全一致か。前ファイルが読めない/壊れている場合は false (=通常どおり保存)。
-function isSameExceptCapturedAt(payload, previousPath) {
+function canonicalizeValue(value) {
+  if (Array.isArray(value)) return value.map(canonicalizeValue);
+  if (!value || typeof value !== "object") return value;
+  return Object.fromEntries(
+    Object.keys(value)
+      .sort()
+      .map((key) => [key, canonicalizeValue(value[key])])
+  );
+}
+
+// 比較用の正規形。capturedAt と手動記入の patch は無視し、snapshots/失敗/不完全リストは
+// フィルタ順に並べ替え、オブジェクトのキー順も正規化する (過去ファイルには第2パス回復分が
+// 末尾に並んだものや、APIのヒーロー返却順が変わる場合があるため)。snapshot.url は公式の競技
+// rq (1/2) の切り替えだけで変わり、数値データとは無関係なので比較から外す。
+function comparablePayload(payload) {
+  const quality = payload?.collectionQuality;
+  const hasQualityObject = Boolean(quality && typeof quality === "object" && !Array.isArray(quality));
+  const rawSnapshots = Array.isArray(payload?.snapshots) ? payload.snapshots : [];
+  return JSON.stringify(
+    canonicalizeValue({
+      ...payload,
+      capturedAt: null,
+      patch: null,
+      collectionQuality: hasQualityObject
+        ? {
+            ...quality,
+            heroUniverse: Array.isArray(quality.heroUniverse) ? [...quality.heroUniverse].sort() : [],
+            failedFilters: sortByFilterOrder(
+              Array.isArray(quality.failedFilters) ? quality.failedFilters : [],
+              (item) => item?.filter ?? {}
+            ),
+            incompleteSnapshots: sortByFilterOrder(
+              Array.isArray(quality.incompleteSnapshots) ? quality.incompleteSnapshots : [],
+              (item) => item?.filters ?? {}
+            ).map((issue) => ({
+              ...(issue && typeof issue === "object" ? issue : {}),
+              missingHeroes: Array.isArray(issue?.missingHeroes) ? [...issue.missingHeroes].sort() : [],
+            })),
+            quarantinedMaps: (Array.isArray(quality.quarantinedMaps) ? [...quality.quarantinedMaps] : []).sort(
+              (a, b) => compareCodePoint(String(a?.map), String(b?.map))
+            ),
+          }
+        : quality,
+      snapshots: sortByFilterOrder(rawSnapshots, (item) => item?.filters ?? {}).map((snapshot) => {
+        if (!snapshot || typeof snapshot !== "object") return snapshot;
+        const { url, ...rest } = snapshot;
+        return rest;
+      }),
+    })
+  );
+}
+
+// capturedAt (と patch・snapshot.url・並び順) を除いて完全一致か。前ファイルが読めない/壊れている場合は
+// false (=通常どおり保存)。
+function isSameExceptCapturedAt(payload, previousPayload) {
+  if (!previousPayload) return false;
   try {
-    const previous = JSON.parse(readFileSync(previousPath, "utf8"));
-    return (
-      JSON.stringify({ ...payload, capturedAt: null }) ===
-      JSON.stringify({ ...previous, capturedAt: null })
-    );
+    return comparablePayload(payload) === comparablePayload(previousPayload);
   } catch {
     return false;
   }
 }
 
+async function tryMidRunCompetitiveRqSwitch(filter, currentCompetitiveRq, delayMs) {
+  const alternateCandidates = OFFICIAL_COMPETITIVE_RQ_CANDIDATES.filter(
+    (candidate) => candidate !== currentCompetitiveRq
+  );
+  let extraAttempts = 0;
+  let confirmedRq = null;
+  let confirmedError = null;
+  for (const candidate of alternateCandidates) {
+    if (delayMs > 0) await sleep(delayMs);
+    try {
+      const altResponse = await fetchOfficialResponse(filter, candidate, {
+        attempts: 1,
+        retryMissingSelection: false,
+        retrySelectionMismatch: false,
+        delayMs,
+      });
+      extraAttempts += altResponse.attempts ?? 1;
+      console.log(`公式競技モードの途中切替を検知: rq=${currentCompetitiveRq} → rq=${candidate}`);
+      return {
+        switched: true,
+        officialCompetitiveRq: candidate,
+        extraAttempts,
+        snapshot: {
+          filters: filter,
+          url: altResponse.url,
+          heroCount: altResponse.parsed.slugCount,
+          heroes: altResponse.parsed.heroes,
+        },
+      };
+    } catch (altErr) {
+      extraAttempts += altErr?.attempts ?? 1;
+      if (altErr?.officialCompetitiveRq) {
+        console.log(`公式競技モードの途中切替を検知: rq=${currentCompetitiveRq} → rq=${altErr.officialCompetitiveRq}`);
+        confirmedRq = altErr.officialCompetitiveRq;
+        confirmedError = altErr;
+        break;
+      }
+    }
+  }
+  return {
+    switched: false,
+    officialCompetitiveRq: confirmedRq,
+    confirmedError,
+    extraAttempts,
+    snapshot: null,
+  };
+}
+
 async function main() {
-  const dry = process.argv.includes("--dry");
-  const pretty = process.argv.includes("--pretty");
-  const limit = readNonNegativeIntOption("limit", FILTERS.length);
-  const delayMs = readNonNegativeIntOption("delay-ms", DEFAULT_DELAY_MS);
+  const { dry, pretty, limit, delayMs } = parseCliArgs(process.argv.slice(2));
   const capturedAt = new Date().toISOString();
   // STATS_DATE_OVERRIDE は重複排除の動作検証用 (通常運用では使わない)
-  const date = process.env.STATS_DATE_OVERRIDE || capturedAt.slice(0, 10); // YYYY-MM-DD
+  const date = (() => {
+    const raw = process.env.STATS_DATE_OVERRIDE;
+    if (!raw) return capturedAt.slice(0, 10); // YYYY-MM-DD
+    const trimmed = raw.trim();
+    const parsedDate = /^\d{4}-\d{2}-\d{2}$/.test(trimmed) ? new Date(`${trimmed}T00:00:00Z`) : null;
+    if (
+      !parsedDate ||
+      Number.isNaN(parsedDate.getTime()) ||
+      parsedDate.toISOString().slice(0, 10) !== trimmed
+    ) {
+      throw new Error("STATS_DATE_OVERRIDE must be a valid YYYY-MM-DD date.");
+    }
+    return trimmed;
+  })();
   const activeFilters = FILTERS.slice(0, limit);
 
   // 失敗許容: 一部フィルタが失敗しても、割合が閾値以内なら「除外して保存」する。
-  // (1,674件のライブ取得では単発の通信/パース差が起きやすく、1件でも中断だと丸ごと1日分を失うため。)
+  // (1,920件のライブ取得では単発の通信/パース差が起きやすく、1件でも中断だと丸ごと1日分を失うため。)
   // 閾値超は systemic 障害(ページ構造変化/ブロック)の疑いとして中断。既定5% / STATS_MAX_FAILURE_RATE で調整可。
-  const maxFailureRate = (() => {
-    const v = Number.parseFloat(process.env.STATS_MAX_FAILURE_RATE ?? "0.05");
-    return Number.isFinite(v) && v >= 0 && v <= 1 ? v : 0.05;
+  const failureRateConfig = (() => {
+    const raw = process.env.STATS_MAX_FAILURE_RATE ?? "0.05";
+    const text = raw.trim();
+    if (!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(text)) {
+      throw new Error("STATS_MAX_FAILURE_RATE must be a number between 0 and 1.");
+    }
+    const [intPart = "0", fracPart = ""] = text.split(".");
+    const numerator = BigInt(`${intPart || "0"}${fracPart}`);
+    const denominator = 10n ** BigInt(fracPart.length);
+    const value = Number(text);
+    if (!Number.isFinite(value) || value < 0 || value > 1 || numerator > denominator) {
+      throw new Error("STATS_MAX_FAILURE_RATE must be a number between 0 and 1.");
+    }
+    return {
+      value,
+      // 浮動小数点誤差 (例: 100 * 0.29 === 28.999999999999996) を避けて厳密な整数商で算出する。
+      maxFailuresFor: (total) => Number((BigInt(total) * numerator) / denominator),
+    };
   })();
-  const maxFailures = Math.floor(activeFilters.length * maxFailureRate);
+  const maxFailureRate = failureRateConfig.value;
+  const maxFailures = failureRateConfig.maxFailuresFor(activeFilters.length);
 
   const snapshots = [];
   const failures = [];
   let officialCompetitiveRq = null;
+  let competitiveProbeAttempted = false;
+  let consecutiveRqOnlyMismatches = 0;
+  let midRunReprobeExhausted = false;
+  let consecutiveTimeouts = 0;
   const retryQueue = [];
   let selectionMismatchCount = 0;
   console.log(`取得予定: ${activeFilters.length}/${FILTERS.length} スナップショット (delay ${delayMs}ms)`);
@@ -735,95 +1048,258 @@ async function main() {
     const filter = activeFilters[i];
     const label = filterLabel(filter);
     const resolvingCompetitive = filter.rq === CANONICAL_COMPETITIVE_RQ && officialCompetitiveRq === null;
+    const pass1Attempts = resolvingCompetitive && !competitiveProbeAttempted ? 3 : 1;
+    if (resolvingCompetitive) competitiveProbeAttempted = true;
+    let nextDelayMs = delayMs;
     try {
       const result = await fetchFilterSnapshot(filter, officialCompetitiveRq, {
-        attempts: resolvingCompetitive ? 3 : 1,
+        attempts: pass1Attempts,
         delayMs,
         resolveCompetitive: resolvingCompetitive,
       });
       officialCompetitiveRq = result.officialCompetitiveRq ?? officialCompetitiveRq;
+      consecutiveTimeouts = 0;
+      if (filter.rq === CANONICAL_COMPETITIVE_RQ) {
+        consecutiveRqOnlyMismatches = 0;
+        midRunReprobeExhausted = false;
+      }
       console.log(`  ✓ ${label}: ${result.snapshot.heroCount} 件`);
       snapshots.push(result.snapshot);
     } catch (err) {
       if (err.officialCompetitiveRq) officialCompetitiveRq = err.officialCompetitiveRq;
-      // 競技 rq を確定できない場合だけ即時中断。通常フィルタの選択不一致(公式が既定ビューを
-      // 返した等)は他の失敗と同様に第2パスで再試行し、回復しなければ失敗フィルタとして除外する。
+      if (err.retryAfterMs) nextDelayMs = Math.max(nextDelayMs, err.retryAfterMs);
+      consecutiveTimeouts = err.isTimeout ? consecutiveTimeouts + 1 : 0;
+      // 競技 rq 候補がすべて選択不一致で確定できない場合だけ即時中断。
+      // missing-selected や通常フィルタの選択不一致は他の失敗と同様に第2パスで再試行し、
+      // 回復しなければ失敗フィルタとして除外する。
       const fatalSelection =
-        err instanceof OfficialFilterSelectionError && officialCompetitiveRq === null && filter.rq === CANONICAL_COMPETITIVE_RQ;
+        err instanceof OfficialFilterSelectionError &&
+        !(err instanceof OfficialFilterSelectionMissingError) &&
+        officialCompetitiveRq === null &&
+        filter.rq === CANONICAL_COMPETITIVE_RQ;
       if (fatalSelection) throw err;
-      const failure = filterFailure(
-        err.code ?? "request",
-        err.message,
-        filter,
-        err.url ?? null,
-        err.attempts
-      );
-      console.error(`  ✗ ${label}: 取得失敗 — ${failure.message} (再試行キュー)`);
-      failures.push(failure);
-      retryQueue.push(failure);
-      if (err instanceof OfficialFilterSelectionMismatchError) {
-        selectionMismatchCount += 1;
-        if (selectionMismatchCount > maxFailures) {
+
+      // 実測では公式APIの競技 rq が 1⇔2 間で頻繁に切り替わる。QP (rq=0) にはランクティアが無いため
+      // rq 拒否時は tier 等も同時に All へ落ち得る。rq を含む選択不一致が連続したら別候補を再探査する。
+      const isRqMismatch =
+        filter.rq === CANONICAL_COMPETITIVE_RQ &&
+        officialCompetitiveRq !== null &&
+        err instanceof OfficialFilterSelectionMismatchError &&
+        err.mismatchedAxes?.includes("rq");
+      if (isRqMismatch) {
+        consecutiveRqOnlyMismatches += 1;
+      } else if (filter.rq === CANONICAL_COMPETITIVE_RQ) {
+        consecutiveRqOnlyMismatches = 0;
+      }
+
+      let recoveredViaRqSwitch = false;
+      let effectiveErr = err;
+      let totalAttempts = err.attempts ?? 1;
+      if (
+        isRqMismatch &&
+        consecutiveRqOnlyMismatches >= MID_RUN_RQ_REPROBE_STREAK &&
+        !midRunReprobeExhausted
+      ) {
+        const probe = await tryMidRunCompetitiveRqSwitch(filter, officialCompetitiveRq, delayMs);
+        totalAttempts += probe.extraAttempts;
+        if (probe.switched) {
+          officialCompetitiveRq = probe.officialCompetitiveRq;
+          consecutiveRqOnlyMismatches = 0;
+          midRunReprobeExhausted = false;
+          console.log(`  ✓ ${label}: ${probe.snapshot.heroCount} 件 (rq=${officialCompetitiveRq} へ切替)`);
+          snapshots.push(probe.snapshot);
+          recoveredViaRqSwitch = true;
+        } else if (probe.officialCompetitiveRq) {
+          officialCompetitiveRq = probe.officialCompetitiveRq;
+          consecutiveRqOnlyMismatches = 0;
+          midRunReprobeExhausted = false;
+          effectiveErr = probe.confirmedError;
+        } else {
+          midRunReprobeExhausted = true;
+        }
+      }
+
+      if (!recoveredViaRqSwitch) {
+        const failure = filterFailure(
+          errorCodeOf(effectiveErr),
+          effectiveErr.message,
+          filter,
+          effectiveErr.url ?? null,
+          totalAttempts
+        );
+        console.error(`  ✗ ${label}: 取得失敗 — ${failure.message} (再試行キュー)`);
+        failures.push(failure);
+        retryQueue.push(failure);
+        if (effectiveErr instanceof OfficialFilterSelectionMismatchError) {
+          selectionMismatchCount += 1;
+          if (selectionMismatchCount > maxFailures) {
+            console.error(
+              `\n選択値の不一致が ${selectionMismatchCount} 件に達し、失敗閾値 ${maxFailures} 件` +
+                ` (${Math.round(maxFailureRate * 100)}%) を超えました。` +
+                " 公式側の縮退 (systemic) の疑いがあるため、再試行せずに中断します (保存しません)。"
+            );
+            throw new CollectionAbortError("selection mismatch threshold exceeded");
+          }
+        }
+        if (consecutiveTimeouts >= MAX_CONSECUTIVE_TIMEOUTS) {
           console.error(
-            `\n選択値の不一致が ${selectionMismatchCount} 件に達し、失敗閾値 ${maxFailures} 件` +
-              ` (${Math.round(maxFailureRate * 100)}%) を超えました。` +
-              " 公式側の縮退 (systemic) の疑いがあるため、再試行せずに中断します (保存しません)。"
+            `\nタイムアウトが ${consecutiveTimeouts} 回連続しました (公式API応答不能)。` +
+              " 長時間ハングを防ぐため中断します (保存しません)。"
           );
-          process.exit(1);
+          throw new CollectionAbortError("consecutive timeout limit exceeded");
         }
       }
     }
-    if (i < activeFilters.length - 1 && delayMs > 0) await sleep(delayMs); // 礼儀: フィルタ間に間隔
+    if (i < activeFilters.length - 1 && delayMs > 0) await sleep(nextDelayMs); // 礼儀: フィルタ間に間隔
   }
 
   if (retryQueue.length > 0) {
+    if (delayMs > 0) await sleep(delayMs); // 礼儀: 第1パス末尾と第2パス先頭の間も間隔を空ける
     console.log(`\n再試行: ${retryQueue.length} フィルタ (各フィルタ残り2回まで)`);
+    let pass2RqMismatchStreak = 0;
+    let pass2ReprobeExhausted = false;
+    let pass2TransitionFailures = [];
+    const pass2ExtraRetries = [];
     for (let i = 0; i < retryQueue.length; i++) {
       const failure = retryQueue[i];
       const label = filterLabel(failure.filter);
+      // 競技フィルタが1件も成功していない (公式競技 rq が未確定) 場合は、ここで候補探査をやり直す。
+      // そのままだと rq=null を公式へ送ってしまい、必ず選択不一致で中断していた。
+      const resolvingCompetitive =
+        failure.filter.rq === CANONICAL_COMPETITIVE_RQ && officialCompetitiveRq === null;
+      let nextDelayMs = delayMs;
       try {
         const result = await fetchFilterSnapshot(failure.filter, officialCompetitiveRq, {
           attempts: 2,
           delayMs,
+          resolveCompetitive: resolvingCompetitive,
         });
         officialCompetitiveRq = result.officialCompetitiveRq ?? officialCompetitiveRq;
+        if (failure.filter.rq === CANONICAL_COMPETITIVE_RQ) {
+          pass2RqMismatchStreak = 0;
+          pass2ReprobeExhausted = false;
+          pass2TransitionFailures = [];
+        }
         const index = failures.indexOf(failure);
         if (index >= 0) failures.splice(index, 1);
         snapshots.push(result.snapshot);
         console.log(`  ↻ ${label}: 再試行成功 (${result.snapshot.heroCount} 件)`);
       } catch (err) {
         if (err.officialCompetitiveRq) officialCompetitiveRq = err.officialCompetitiveRq;
+        if (err.retryAfterMs) nextDelayMs = Math.max(nextDelayMs, err.retryAfterMs);
         if (
           err instanceof OfficialFilterSelectionError &&
+          !(err instanceof OfficialFilterSelectionMissingError) &&
           officialCompetitiveRq === null &&
           failure.filter.rq === CANONICAL_COMPETITIVE_RQ
         ) {
           throw err;
         }
-        failure.code = err.code ?? failure.code;
+
+        const isPass2RqMismatch =
+          failure.filter.rq === CANONICAL_COMPETITIVE_RQ &&
+          officialCompetitiveRq !== null &&
+          err instanceof OfficialFilterSelectionMismatchError &&
+          err.mismatchedAxes?.includes("rq");
+        if (isPass2RqMismatch) {
+          pass2RqMismatchStreak += 1;
+        } else if (failure.filter.rq === CANONICAL_COMPETITIVE_RQ) {
+          pass2RqMismatchStreak = 0;
+          pass2TransitionFailures = [];
+        }
+
+        let recoveredViaRqSwitch = false;
+        let effectiveErr = err;
+        let addedAttempts = err.attempts ?? 1;
+        if (
+          isPass2RqMismatch &&
+          pass2RqMismatchStreak >= MID_RUN_RQ_REPROBE_STREAK &&
+          !pass2ReprobeExhausted
+        ) {
+          const probe = await tryMidRunCompetitiveRqSwitch(failure.filter, officialCompetitiveRq, delayMs);
+          addedAttempts += probe.extraAttempts;
+          if (probe.switched) {
+            officialCompetitiveRq = probe.officialCompetitiveRq;
+            pass2RqMismatchStreak = 0;
+            pass2ReprobeExhausted = false;
+            pass2ExtraRetries.push(...pass2TransitionFailures);
+            pass2TransitionFailures = [];
+            const index = failures.indexOf(failure);
+            if (index >= 0) failures.splice(index, 1);
+            snapshots.push(probe.snapshot);
+            console.log(`  ↻ ${label}: 再試行成功 (${probe.snapshot.heroCount} 件 / rq=${officialCompetitiveRq} へ切替)`);
+            recoveredViaRqSwitch = true;
+          } else if (probe.officialCompetitiveRq) {
+            officialCompetitiveRq = probe.officialCompetitiveRq;
+            pass2RqMismatchStreak = 0;
+            pass2ReprobeExhausted = false;
+            pass2ExtraRetries.push(...pass2TransitionFailures);
+            pass2TransitionFailures = [];
+            effectiveErr = probe.confirmedError;
+          } else {
+            pass2ReprobeExhausted = true;
+            pass2TransitionFailures = [];
+          }
+        }
+
+        if (!recoveredViaRqSwitch) {
+          failure.code = errorCodeOf(effectiveErr);
+          failure.message = effectiveErr.message;
+          failure.url = effectiveErr.url ?? failure.url;
+          failure.attempts += addedAttempts;
+          if (isPass2RqMismatch && !pass2ReprobeExhausted) {
+            pass2TransitionFailures.push(failure);
+          }
+          console.error(`  ✗ ${label}: 再試行後も取得失敗 — ${failure.message}`);
+        }
+      }
+      if (i < retryQueue.length - 1 && delayMs > 0) await sleep(nextDelayMs);
+    }
+
+    // 第2パス中に公式 rq が切り替わった場合、切替直前に旧 rq で落ちた最大2件も新 rq で1回救済する。
+    for (let i = 0; i < pass2ExtraRetries.length; i++) {
+      const failure = pass2ExtraRetries[i];
+      if (!failures.includes(failure)) continue;
+      if (delayMs > 0) await sleep(delayMs);
+      const label = filterLabel(failure.filter);
+      try {
+        const result = await fetchFilterSnapshot(failure.filter, officialCompetitiveRq, {
+          attempts: 1,
+          delayMs,
+          resolveCompetitive: false,
+        });
+        const index = failures.indexOf(failure);
+        if (index >= 0) failures.splice(index, 1);
+        snapshots.push(result.snapshot);
+        console.log(`  ↻ ${label}: rq=${officialCompetitiveRq} 切替後の再試行成功 (${result.snapshot.heroCount} 件)`);
+      } catch (err) {
+        failure.code = errorCodeOf(err);
         failure.message = err.message;
         failure.url = err.url ?? failure.url;
-        failure.attempts += err.attempts;
-        console.error(`  ✗ ${label}: 再試行後も取得失敗 — ${failure.message}`);
+        failure.attempts += err.attempts ?? 1;
+        console.error(`  ✗ ${label}: rq切替後の再試行も失敗 — ${failure.message}`);
       }
-      if (i < retryQueue.length - 1 && delayMs > 0) await sleep(delayMs);
     }
   }
 
   if (snapshots.length === 0) {
     console.error("\n全フィルタの取得に失敗しました。中断します。");
-    process.exit(1);
+    throw new CollectionAbortError("all filters failed");
   }
+
+  snapshots.splice(0, snapshots.length, ...sortByFilterOrder(snapshots, (snapshot) => snapshot.filters));
 
   const quarantine = quarantineIncompleteMaps(activeFilters, snapshots, failures);
   snapshots.splice(0, snapshots.length, ...quarantine.snapshots);
+  failures.splice(0, failures.length, ...sortByFilterOrder(failures, (failure) => failure.filter));
   if (snapshots.length === 0) {
     console.error("\n品質基準未満のマップを隔離した結果、保存可能なフィルタがありません。中断します。");
-    process.exit(1);
+    throw new CollectionAbortError("all maps quarantined");
   }
 
   const previousPath = findLatestSnapshotPath(OUT_DIR, date);
-  assertHeroAvailability(snapshots, previousPath);
+  const previousPayload = readJsonFile(previousPath);
+  assertHeroAvailability(snapshots, previousPayload);
   const coverage = assertCoverage(quarantine.activeFilters, snapshots);
   assertTierAxisNotCollapsed(snapshots);
   assertRankedAxisNotCollapsed(snapshots);
@@ -837,7 +1313,7 @@ async function main() {
         `\n失敗が閾値 ${maxFailures} 件 (${Math.round(maxFailureRate * 100)}%) を超えました。` +
           ` systemic 障害の疑いがあるため中断します (保存しません)。`
       );
-      process.exit(1);
+      throw new CollectionAbortError("failure threshold exceeded");
     }
     console.warn(`\n閾値内 (<= ${maxFailures} 件) のため、失敗分を除いた ${snapshots.length} 件を保存します。`);
   }
@@ -845,7 +1321,7 @@ async function main() {
   const collectionQuality = collectQuality(
     snapshots,
     failures,
-    previousPath,
+    previousPayload,
     coverage,
     quarantine.quarantinedMaps
   );
@@ -871,11 +1347,12 @@ async function main() {
   };
 
   if (dry) {
+    const fmt = (v) => (v == null ? "-" : `${v}%`);
     console.log("\n[--dry] 保存しません。先頭スナップショットの先頭5件:");
     const first = snapshots[0];
     console.log(`  filters: ${JSON.stringify(first.filters)}`);
     for (const [slug, v] of Object.entries(first.heroes).slice(0, 5)) {
-      console.log(`    ${slug.padEnd(14)} win ${v.win}%  pick ${v.pick}%  ban ${v.ban}%`);
+      console.log(`    ${slug.padEnd(14)} win ${fmt(v.win)}  pick ${fmt(v.pick)}  ban ${fmt(v.ban)}`);
     }
     return;
   }
@@ -883,7 +1360,7 @@ async function main() {
   // 重複排除: 直近スナップショットと capturedAt 以外が同一なら保存しない。
   // --limit の部分取得は snapshots 件数や filterPlan.capturedFilterCount が変わるため、
   // フル取得の前日分と誤って同一視されることはない。
-  if (previousPath && isSameExceptCapturedAt(payload, previousPath)) {
+  if (previousPath && isSameExceptCapturedAt(payload, previousPayload)) {
     console.log(
       `\n重複排除: ${basename(previousPath)} とデータ同一 (capturedAt のみ差分) のため保存をスキップします。`
     );
@@ -892,11 +1369,18 @@ async function main() {
 
   mkdirSync(OUT_DIR, { recursive: true });
   const outPath = resolve(OUT_DIR, `${date}.json`);
-  writeFileSync(outPath, JSON.stringify(payload, null, pretty ? 2 : 0) + "\n", "utf8");
+  const tmpPath = resolve(OUT_DIR, `.${date}.json.tmp-${process.pid}-${Date.now()}`);
+  try {
+    writeFileSync(tmpPath, JSON.stringify(payload, null, pretty ? 2 : 0) + "\n", "utf8");
+    renameSync(tmpPath, outPath);
+  } catch (err) {
+    rmSync(tmpPath, { force: true });
+    throw err;
+  }
   console.log(`\n保存: ${outPath} (${snapshots.length} スナップショット)`);
 }
 
 main().catch((err) => {
-  console.error(err);
-  process.exit(1);
+  if (!(err instanceof CollectionAbortError)) console.error(err);
+  process.exitCode = 1;
 });

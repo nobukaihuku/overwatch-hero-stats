@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
@@ -19,11 +19,11 @@ const DEFAULT_TEST_GROUP_COUNT = 2;
 const DEFAULT_TEST_LIMIT = FILTERS_PER_INPUT_MAP_REGION * DEFAULT_TEST_GROUP_COUNT;
 const TOTAL_FILTER_COUNT = 2 * 32 * 3 * FILTERS_PER_INPUT_MAP_REGION;
 const METRIC_CASES = [
-  ...[-1, 100.01, -Infinity, Infinity, NaN, "-1", "100.01", "Infinity", "-Infinity", "NaN",
-    "50garbage", "50%garbage", "", " ", "%", "--", null, undefined, true, false, [], {}, ["50"]]
+  ...[-1, 100.01, -Infinity, Infinity, NaN, "-1", "-0", "-0.0%", "100.01", "Infinity", "-Infinity", "NaN",
+    "50garbage", "50%garbage", "", " ", "%", "--", "0x10", "1e1", "0b1", null, undefined, true, false, [], {}, ["50"]]
     .map((value) => ({ value, expected: null })),
-  ...[0, 100, "0", "100", "25.5%", " 42 % ", "12.5"]
-    .map((value) => ({ value, expected: Number(String(value).trim().replace(/%$/, "")) })),
+  ...[0, -0, 100, "0", "100", "25.5%", " 42 % ", "12.5"]
+    .map((value) => ({ value, expected: Object.is(value, -0) ? 0 : Number(String(value).trim().replace(/%$/, "")) })),
 ];
 
 if (MOCK_MODE) {
@@ -51,19 +51,77 @@ if (MOCK_MODE) {
 
     const supportedRankedRq = MOCK_MODE === "valid-rq1" || MOCK_MODE.includes("probe-rq1")
       ? "1"
-      : ["fallback", "timeout"].includes(MOCK_MODE) ? null : "2";
+      : MOCK_MODE === "mid-run-rq-flip" || MOCK_MODE === "mid-run-rq-flip-with-tier-reset"
+        ? (requestCount <= 10 ? "2" : "1")
+        : MOCK_MODE === "pass2-rq-flip"
+          ? (requestCount <= 100 ? "2" : "1")
+          : ["fallback", "timeout"].includes(MOCK_MODE) ? null : "2";
     const isRanked = officialRq === supportedRankedRq;
     const tierIndex = Math.max(0, TIERS.indexOf(url.searchParams.get("tier")));
     const selected = Object.fromEntries(AXES.map((axis) => [axis, url.searchParams.get(axis)]));
 
-    if (officialRq !== "0" && !isRanked) selected.rq = "0";
+    if (officialRq !== "0" && !isRanked) {
+      selected.rq = "0";
+      if (MOCK_MODE === "mid-run-rq-flip-with-tier-reset") selected.tier = "All";
+    }
     const probeTarget = officialRq !== "0" &&
       url.searchParams.get("region") === "Americas" && url.searchParams.get("tier") === "All";
     if (MOCK_MODE === "probe-transport-persistent" && probeTarget) throw new Error("mock transport failure");
+    // 初回パス (同URL 3回) だけ失敗し、第2パスで回復する探査フィルタ。
+    if (MOCK_MODE === "probe-transport-first-pass" && probeTarget && urlAttempts <= 3) {
+      throw new Error("mock transport failure");
+    }
     const targetKey = `${url.searchParams.get("map")}|${url.searchParams.get("region")}|${url.searchParams.get("tier")}`;
     const mismatchTarget = url.searchParams.get("region") === "Asia" && url.searchParams.get("tier") === "Grandmaster";
+    if (MOCK_MODE === "mismatch-then-transport" && mismatchTarget && urlAttempts >= 2) {
+      return new Response("bad gateway", { status: 502 });
+    }
+    if (MOCK_MODE === "http-502-stalled-cancel" && mismatchTarget) {
+      return {
+        ok: false,
+        status: 502,
+        body: { cancel: () => new Promise(() => {}) },
+      };
+    }
+    if (MOCK_MODE === "primitive-rejection" && mismatchTarget) {
+      throw "raw socket reset";
+    }
+    if (MOCK_MODE === "frozen-error-rejection" && mismatchTarget) {
+      throw Object.freeze(new Error("frozen transport error"));
+    }
+    if (MOCK_MODE === "start-outage-all-fail") {
+      throw new Error("outage transport error");
+    }
+    if (MOCK_MODE === "http-429-retry-after" && probeTarget && urlAttempts === 1) {
+      return new Response("too many requests", {
+        status: 429,
+        headers: { "Retry-After": "1" },
+      });
+    }
+    if (MOCK_MODE === "http-429-pass1-nonprobe" && url.searchParams.get("tier") === "Bronze" && urlAttempts === 1) {
+      return new Response("too many requests", {
+        status: 429,
+        headers: { "Retry-After": "1" },
+      });
+    }
+    if (MOCK_MODE === "fetch-failed-with-cause" && mismatchTarget) {
+      const cause = Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
+      throw new TypeError("fetch failed", { cause });
+    }
+    if (
+      MOCK_MODE === "pass2-rq-flip" &&
+      requestCount <= 100 &&
+      officialRq !== "0" &&
+      url.searchParams.get("map") === "antarctic-peninsula" &&
+      url.searchParams.get("region") === "Americas" &&
+      ["Bronze", "Silver", "Gold", "Platinum", "Emerald"].includes(url.searchParams.get("tier"))
+    ) {
+      return new Response("bad gateway", { status: 502 });
+    }
     const selectionMismatch =
       (MOCK_MODE === "selection-mismatch-persistent" && mismatchTarget) ||
+      (MOCK_MODE === "mismatch-then-transport" && mismatchTarget && urlAttempts === 1) ||
+      (MOCK_MODE === "probe-confirmed-then-mismatch" && probeTarget && officialRq === "2" && urlAttempts === 2) ||
       (MOCK_MODE === "selection-mismatch-once" && mismatchTarget && !mismatchSeen.has(targetKey)) ||
       (MOCK_MODE === "selection-mismatch-systemic" && officialRq !== "0" && url.searchParams.get("region") !== "Americas");
     if (selectionMismatch) {
@@ -80,14 +138,25 @@ if (MOCK_MODE) {
         (MOCK_MODE === "missing-selected-persistent" && url.searchParams.get("region") === "Asia") ||
         (MOCK_MODE === "missing-selected-axis" && ["Asia", "Europe"].includes(url.searchParams.get("region"))));
     const missingSelectionTarget =
-      isRanked && url.searchParams.get("map") === "all-maps" && (missingWholeMap || missingGrandmaster);
+      isRanked && url.searchParams.get("map") === "all-maps" && (
+        missingWholeMap ||
+        missingGrandmaster ||
+        (MOCK_MODE === "probe-missing-selected-first-pass" && probeTarget && urlAttempts <= 3) ||
+        (MOCK_MODE === "probe-missing-selected-persistent" && probeTarget) ||
+        (MOCK_MODE === "tier-collapsed-without-all" && url.searchParams.get("region") === "Asia" && url.searchParams.get("tier") === "All")
+      );
     if (missingSelectionTarget) missingSelectionSeen.add(targetKey);
 
+    const collapsedTierValues = MOCK_MODE === "tier-collapsed-without-all" && url.searchParams.get("region") === "Asia";
+    const allNullLowSample =
+      MOCK_MODE === "all-null-low-sample-region" &&
+      url.searchParams.get("map") === "antarctic-peninsula" &&
+      url.searchParams.get("region") === "Asia";
     const cells = {
       name: "Ana",
-      winrate: isRanked ? 50 + tierIndex / 10 : 45,
-      pickrate: isRanked ? 10 + tierIndex / 10 : 5,
-      banrate: isRanked ? 1 : 0,
+      winrate: allNullLowSample ? -1 : isRanked ? (collapsedTierValues ? 50 : 50 + tierIndex / 10) : 45,
+      pickrate: allNullLowSample ? -1 : isRanked ? (collapsedTierValues ? 10 : 10 + tierIndex / 10) : 5,
+      banrate: allNullLowSample ? -1 : isRanked ? 1 : MOCK_MODE === "dry-null-ban" ? null : 0,
     };
     if (MOCK_MODE === "missing-metrics" && url.searchParams.get("tier") === "Grandmaster") {
       cells.winrate = "--";
@@ -111,14 +180,23 @@ if (MOCK_MODE) {
           ...(!missingHeroTarget
             ? [{
                 id: "mercy",
-                cells: { name: "Mercy", winrate: 50, pickrate: 10, banrate: isRanked ? 1 : 0 },
+                cells: allNullLowSample
+                  ? { name: "Mercy", winrate: -1, pickrate: -1, banrate: -1 }
+                  : { name: "Mercy", winrate: 50, pickrate: 10, banrate: isRanked ? 1 : 0 },
               }]
             : []),
         ],
         extrema: {},
         ...(missingSelectionTarget ||
           (MOCK_MODE === "probe-rq1-retried-rejection" && probeTarget && officialRq === "2" && urlAttempts < 3)
-          ? {} : { selected }),
+          ? {}
+          : MOCK_MODE === "array-selected-persistent" && mismatchTarget
+            ? { selected: [] }
+            : MOCK_MODE === "probe-blank-selected-persistent" && probeTarget
+              ? { selected: {} }
+              : MOCK_MODE === "array-axis-selected-persistent" && mismatchTarget
+                ? { selected: { ...selected, rq: [selected.rq] } }
+                : { selected }),
       },
       columns: [],
     };
@@ -126,6 +204,12 @@ if (MOCK_MODE) {
     const parseTarget = isRanked &&
       (MOCK_MODE.startsWith("probe-") ? probeTarget :
         url.searchParams.get("region") === "Asia" && url.searchParams.get("tier") === "Grandmaster");
+    if (MOCK_MODE === "probe-confirmed-then-mismatch" && probeTarget && officialRq === "2" && urlAttempts === 1) {
+      body.rates.rates = [];
+    }
+    if (MOCK_MODE === "blank-row-id-persistent" && mismatchTarget) {
+      body.rates.rates.push({ id: "   ", cells });
+    }
     if (parseTarget && (MOCK_MODE.includes("persistent") || MOCK_MODE.includes("retried-rejection") ||
         (MOCK_MODE.includes("transient") && urlAttempts < 3))) {
       if (MOCK_MODE.includes("empty") || MOCK_MODE === "probe-rq1-retried-rejection") body.rates.rates = [];
@@ -147,10 +231,14 @@ if (MOCK_MODE) {
     });
   };
 } else {
-  function runCollector(mode, outDir, { limit = DEFAULT_TEST_LIMIT, fetchTimeoutMs, envExtra = {} } = {}) {
+  function runCollector(
+    mode,
+    outDir,
+    { limit = DEFAULT_TEST_LIMIT, fetchTimeoutMs, envExtra = {}, extraArgs = [], delayMs = 0 } = {}
+  ) {
     return spawnSync(
       process.execPath,
-      ["--import", pathToFileURL(THIS_FILE).href, COLLECTOR, `--limit=${limit}`, "--delay-ms=0"],
+      ["--import", pathToFileURL(THIS_FILE).href, COLLECTOR, `--limit=${limit}`, `--delay-ms=${delayMs}`, ...extraArgs],
       {
         cwd: REPO_ROOT,
         encoding: "utf8",
@@ -378,6 +466,14 @@ if (MOCK_MODE) {
       assert.equal(payload.filterPlan.capturedFilterCount, limit);
       assert.equal(payload.filterPlan.failedFilterCount, 0);
       assert.equal(payload.collectionQuality.status, "complete");
+      // 第2パスで回復したフィルタも末尾ではなくフィルタ定義順の位置に保存される。
+      assert.deepEqual(
+        payload.snapshots.map(({ filters }) => `${filters.region}|${filters.rq}|${filters.tier}`),
+        ["Americas", "Asia", "Europe"].flatMap((region) => [
+          `${region}|0|All`,
+          ...TIERS.map((tier) => `${region}|2|${tier}`),
+        ])
+      );
       const recovered = payload.snapshots.find(
         (snapshot) => snapshot.filters.region === "Asia" && snapshot.filters.tier === "Grandmaster"
       );
@@ -496,6 +592,582 @@ if (MOCK_MODE) {
       assert.equal(payload.filterPlan.quarantinedMapCount, 1);
       assert.equal(payload.collectionQuality.quarantinedMaps[0].map, "all-maps");
       assert.ok(payload.snapshots.every((snapshot) => snapshot.filters.map !== "all-maps"));
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  test("re-probes the competitive rq on the retry pass instead of requesting rq=null", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-probe-retry-"));
+    try {
+      // QP 1件 + 競技 1件 (= 探査フィルタ)。探査が通信失敗すると競技 rq が未確定のまま第2パスへ進む。
+      const result = runCollector("probe-transport-first-pass", outDir, { limit: 2 });
+      assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+      assert.doesNotMatch(result.stdout, /rq=null/);
+      assert.match(result.stdout, /再試行成功/);
+      assert.equal((result.stdout.match(/\[mock-fetch\]/g) ?? []).length, 5);
+      const payload = JSON.parse(await readFile(join(outDir, `${TEST_DATE}.json`), "utf8"));
+      assert.equal(payload.filterPlan.capturedFilterCount, 2);
+      assert.equal(payload.filterPlan.failedFilterCount, 0);
+      const ranked = payload.snapshots.find((snapshot) => snapshot.filters.rq === "2");
+      assert.equal(new URL(ranked.url).searchParams.get("rq"), "2");
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  test("dedupes identical data even when the previous run recovered filters on the retry pass", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-dedupe-retry-order-"));
+    try {
+      const first = runCollector("selection-mismatch-once", outDir, { limit: 30 });
+      assert.equal(first.status, 0, `${first.stdout}\n${first.stderr}`);
+      await rename(join(outDir, `${TEST_DATE}.json`), join(outDir, "2098-12-31.json"));
+
+      const second = runCollector("valid-rq2", outDir, { limit: 30 });
+      assert.equal(second.status, 0, `${second.stdout}\n${second.stderr}`);
+      assert.match(second.stdout, /重複排除/);
+      await assert.rejects(readFile(join(outDir, `${TEST_DATE}.json`), "utf8"), { code: "ENOENT" });
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  test("dedupe ignores snapshot order and official rq in urls but not data changes", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-dedupe-legacy-"));
+    try {
+      const first = runCollector("valid-rq2", outDir, { limit: 30 });
+      assert.equal(first.status, 0, `${first.stdout}\n${first.stderr}`);
+      const todayPath = join(outDir, `${TEST_DATE}.json`);
+      const previousPath = join(outDir, "2098-12-31.json");
+      const payload = JSON.parse(await readFile(todayPath, "utf8"));
+      await rm(todayPath);
+
+      // 過去ファイルの形: 第2パス回復分が末尾に並び、公式競技 rq=1 の日の url を持つ。
+      payload.snapshots.reverse();
+      for (const snapshot of payload.snapshots) snapshot.url = snapshot.url.replace("rq=2", "rq=1");
+      await writeFile(previousPath, JSON.stringify(payload), "utf8");
+      const same = runCollector("valid-rq2", outDir, { limit: 30 });
+      assert.equal(same.status, 0, `${same.stdout}\n${same.stderr}`);
+      assert.match(same.stdout, /重複排除/);
+      await assert.rejects(readFile(todayPath, "utf8"), { code: "ENOENT" });
+
+      payload.snapshots[0].heroes.ana.win = 12.3;
+      await writeFile(previousPath, JSON.stringify(payload), "utf8");
+      const changed = runCollector("valid-rq2", outDir, { limit: 30 });
+      assert.equal(changed.status, 0, `${changed.stdout}\n${changed.stderr}`);
+      assert.doesNotMatch(changed.stdout, /重複排除/);
+      await readFile(todayPath, "utf8");
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  for (const value of ["abc", "-1", "1.5"]) {
+    test(`rejects invalid STATS_FETCH_DELAY_MS=${value} instead of disabling the delay`, async () => {
+      const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-delay-"));
+      try {
+        const result = runCollector("valid-rq2", outDir, { limit: 1, envExtra: { STATS_FETCH_DELAY_MS: value } });
+        assert.equal(result.status, 1, `${result.stdout}\n${result.stderr}`);
+        assert.match(result.stderr, /STATS_FETCH_DELAY_MS must be a non-negative integer/);
+        assert.equal((result.stdout.match(/\[mock-fetch\]/g) ?? []).length, 0);
+      } finally {
+        await rm(outDir, { recursive: true, force: true });
+      }
+    });
+  }
+
+  test("queues missing-selected on the first competitive probe instead of aborting the whole run", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-probe-missing-selected-"));
+    try {
+      const limit = 30;
+      const recovered = runCollector("probe-missing-selected-first-pass", outDir, { limit });
+      assert.equal(recovered.status, 0, `${recovered.stdout}\n${recovered.stderr}`);
+      assert.match(recovered.stdout, /再試行成功/);
+      const recoveredPayload = JSON.parse(await readFile(join(outDir, `${TEST_DATE}.json`), "utf8"));
+      assert.equal(recoveredPayload.filterPlan.capturedFilterCount, limit);
+      assert.equal(recoveredPayload.collectionQuality.status, "complete");
+      await rm(join(outDir, `${TEST_DATE}.json`));
+
+      const persistent = runCollector("probe-missing-selected-persistent", outDir, { limit });
+      assert.equal(persistent.status, 0, `${persistent.stdout}\n${persistent.stderr}`);
+      const persistentPayload = JSON.parse(await readFile(join(outDir, `${TEST_DATE}.json`), "utf8"));
+      assert.equal(persistentPayload.filterPlan.capturedFilterCount, limit - 1);
+      assert.equal(persistentPayload.collectionQuality.failedFilters.length, 1);
+      assert.equal(persistentPayload.collectionQuality.failedFilters[0].code, "missing-selected");
+      assert.equal(persistentPayload.collectionQuality.failedFilters[0].attempts, 5);
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  test("keeps confirmed competitive rq when a later probe retry hits selection mismatch", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-probe-confirmed-mismatch-"));
+    try {
+      const limit = 30;
+      const result = runCollector("probe-confirmed-then-mismatch", outDir, { limit });
+      assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+      assert.doesNotMatch(result.stdout, /rq=1/);
+      assert.match(result.stdout, /再試行成功/);
+      const payload = JSON.parse(await readFile(join(outDir, `${TEST_DATE}.json`), "utf8"));
+      assert.equal(payload.filterPlan.capturedFilterCount, limit);
+      assert.equal(payload.collectionQuality.status, "complete");
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  test("updates failure.code to request when pass 2 fails with a transport error after pass 1 selection mismatch", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-retry-code-update-"));
+    try {
+      const limit = 30;
+      const result = runCollector("mismatch-then-transport", outDir, { limit });
+      assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+      const payload = JSON.parse(await readFile(join(outDir, `${TEST_DATE}.json`), "utf8"));
+      assert.equal(payload.collectionQuality.failedFilters.length, 1);
+      assert.equal(payload.collectionQuality.failedFilters[0].code, "request");
+      assert.match(payload.collectionQuality.failedFilters[0].message, /HTTP 502/);
+      assert.equal(payload.collectionQuality.failedFilters[0].attempts, 3);
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  test("detects tier axis collapse even when tier=All is missing", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-tier-collapse-no-all-"));
+    try {
+      const result = runCollector("tier-collapsed-without-all", outDir, { limit: 30 });
+      assert.equal(result.status, 1, `${result.stdout}\n${result.stderr}`);
+      assert.match(result.stderr, /縮退検知:.*全ティア変種が完全同値/);
+      await assert.rejects(readFile(join(outDir, `${TEST_DATE}.json`), "utf8"), { code: "ENOENT" });
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  test("treats array rates.selected as missing-selected and whitespace row ids as missing-row-id", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-malformed-shapes-"));
+    try {
+      const arraySelected = runCollector("array-selected-persistent", outDir, { limit: 30 });
+      assert.equal(arraySelected.status, 0, `${arraySelected.stdout}\n${arraySelected.stderr}`);
+      const arrayPayload = JSON.parse(await readFile(join(outDir, `${TEST_DATE}.json`), "utf8"));
+      assert.equal(arrayPayload.collectionQuality.failedFilters[0].code, "missing-selected");
+      await rm(join(outDir, `${TEST_DATE}.json`));
+
+      const blankRowId = runCollector("blank-row-id-persistent", outDir, { limit: 30 });
+      assert.equal(blankRowId.status, 0, `${blankRowId.stdout}\n${blankRowId.stderr}`);
+      const blankPayload = JSON.parse(await readFile(join(outDir, `${TEST_DATE}.json`), "utf8"));
+      assert.equal(blankPayload.collectionQuality.failedFilters[0].code, "missing-row-id");
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  test("dedupe ignores hero key order and manual patch annotations", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-dedupe-canonical-"));
+    try {
+      const first = runCollector("valid-rq2", outDir, { limit: 30 });
+      assert.equal(first.status, 0, `${first.stdout}\n${first.stderr}`);
+      const todayPath = join(outDir, `${TEST_DATE}.json`);
+      const previousPath = join(outDir, "2098-12-31.json");
+      const payload = JSON.parse(await readFile(todayPath, "utf8"));
+      await rm(todayPath);
+
+      payload.patch = "Season 15 Midseason";
+      for (const snapshot of payload.snapshots) {
+        snapshot.heroes = Object.fromEntries(Object.entries(snapshot.heroes).reverse());
+      }
+      await writeFile(previousPath, JSON.stringify(payload), "utf8");
+
+      const second = runCollector("valid-rq2", outDir, { limit: 30 });
+      assert.equal(second.status, 0, `${second.stdout}\n${second.stderr}`);
+      assert.match(second.stdout, /重複排除/);
+      await assert.rejects(readFile(todayPath, "utf8"), { code: "ENOENT" });
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  for (const value of ["abc", "0.5garbage", "-0.1", "1.5"]) {
+    test(`rejects invalid STATS_MAX_FAILURE_RATE=${value}`, async () => {
+      const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-max-fail-"));
+      try {
+        const result = runCollector("valid-rq2", outDir, {
+          limit: 1,
+          envExtra: { STATS_MAX_FAILURE_RATE: value },
+        });
+        assert.equal(result.status, 1, `${result.stdout}\n${result.stderr}`);
+        assert.match(result.stderr, /STATS_MAX_FAILURE_RATE must be a number between 0 and 1/);
+        assert.equal((result.stdout.match(/\[mock-fetch\]/g) ?? []).length, 0);
+      } finally {
+        await rm(outDir, { recursive: true, force: true });
+      }
+    });
+  }
+
+  for (const value of ["2026-02-31", "2026-13-01", "2026-99-99", "../evil", "2026/12/06"]) {
+    test(`rejects invalid STATS_DATE_OVERRIDE=${value}`, async () => {
+      const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-date-override-"));
+      try {
+        const result = runCollector("valid-rq2", outDir, {
+          limit: 1,
+          envExtra: { STATS_DATE_OVERRIDE: value },
+        });
+        assert.equal(result.status, 1, `${result.stdout}\n${result.stderr}`);
+        assert.match(result.stderr, /STATS_DATE_OVERRIDE must be a valid YYYY-MM-DD date/);
+        assert.doesNotMatch(result.stderr, /RangeError/);
+        assert.equal((result.stdout.match(/\[mock-fetch\]/g) ?? []).length, 0);
+      } finally {
+        await rm(outDir, { recursive: true, force: true });
+      }
+    });
+  }
+
+  test("rejects unknown CLI flags and applies last-wins for repeated CLI options", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-cli-args-"));
+    try {
+      for (const badArgs of [["--dry-run"], ["--limit", "5"], ["--delay=0"]]) {
+        const bad = runCollector("valid-rq2", outDir, { limit: 1, extraArgs: badArgs });
+        assert.equal(bad.status, 1, `${bad.stdout}\n${bad.stderr}`);
+        assert.match(bad.stderr, /Unknown CLI option/);
+        assert.equal((bad.stdout.match(/\[mock-fetch\]/g) ?? []).length, 0);
+      }
+
+      const lastWins = runCollector("valid-rq2", outDir, { limit: 1, extraArgs: ["--limit=2"] });
+      assert.equal(lastWins.status, 0, `${lastWins.stdout}\n${lastWins.stderr}`);
+      const payload = JSON.parse(await readFile(join(outDir, `${TEST_DATE}.json`), "utf8"));
+      assert.equal(payload.filterPlan.capturedFilterCount, 2);
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects 32-bit setTimeout overflow values for delay and timeout", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-timer-overflow-"));
+    try {
+      const delayEnv = runCollector("valid-rq2", outDir, {
+        limit: 1,
+        envExtra: { STATS_FETCH_DELAY_MS: "2147483648" },
+      });
+      assert.equal(delayEnv.status, 1);
+      assert.match(delayEnv.stderr, /STATS_FETCH_DELAY_MS must be a non-negative integer/);
+
+      const timeoutEnv = runCollector("valid-rq2", outDir, {
+        limit: 1,
+        fetchTimeoutMs: "2147483648",
+      });
+      assert.equal(timeoutEnv.status, 1);
+      assert.match(timeoutEnv.stderr, /STATS_FETCH_TIMEOUT_MS must be a positive integer/);
+
+      const delayArg = runCollector("valid-rq2", outDir, {
+        limit: 1,
+        extraArgs: ["--delay-ms=2147483648"],
+      });
+      assert.equal(delayArg.status, 1);
+      assert.match(delayArg.stderr, /--delay-ms must be a non-negative integer/);
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  test("treats empty rates.selected object on first competitive probe as missing-selected instead of rejecting rq", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-empty-selected-probe-"));
+    try {
+      const result = runCollector("probe-blank-selected-persistent", outDir, { limit: 30 });
+      assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+      assert.doesNotMatch(result.stdout, /rq=1/);
+      const payload = JSON.parse(await readFile(join(outDir, `${TEST_DATE}.json`), "utf8"));
+      assert.equal(payload.collectionQuality.failedFilters.length, 1);
+      assert.equal(payload.collectionQuality.failedFilters[0].code, "missing-selected");
+      assert.equal(payload.collectionQuality.failedFilters[0].attempts, 5);
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  test("ignores future-dated snapshots when finding the previous snapshot", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-future-snapshot-"));
+    try {
+      await writeFile(
+        join(outDir, "2099-01-02.json"),
+        JSON.stringify({ snapshots: [{ heroes: { ana: {}, mercy: {}, genji: {}, tracer: {}, winston: {} } }] }),
+        "utf8"
+      );
+      // 2099-01-01 の実行は未来ファイル 2099-01-02.json を比較対象にしないため、2ヒーローでも中断しない。
+      const result = runCollector("valid-rq2", outDir, { limit: 30 });
+      assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+      await readFile(join(outDir, `${TEST_DATE}.json`), "utf8");
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  test("formats null metrics as dash in --dry output without writing a file", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-dry-null-"));
+    try {
+      const result = runCollector("dry-null-ban", outDir, { limit: 1, extraArgs: ["--dry"] });
+      assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+      assert.match(result.stdout, /ban -/);
+      assert.doesNotMatch(result.stdout, /null%/);
+      await assert.rejects(readFile(join(outDir, `${TEST_DATE}.json`), "utf8"), { code: "ENOENT" });
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects non-primitive axis values like array rq in rates.selected as missing-selected", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-array-axis-selected-"));
+    try {
+      const result = runCollector("array-axis-selected-persistent", outDir, { limit: 30 });
+      assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+      const payload = JSON.parse(await readFile(join(outDir, `${TEST_DATE}.json`), "utf8"));
+      assert.equal(payload.collectionQuality.failedFilters.length, 1);
+      assert.equal(payload.collectionQuality.failedFilters[0].code, "missing-selected");
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  test("does not crash when the previous snapshot file contains malformed JSON structures", async () => {
+    for (const content of ["null", "[]", JSON.stringify({ snapshots: "bad" }), JSON.stringify({ snapshots: [null] })]) {
+      const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-bad-prev-"));
+      try {
+        await writeFile(join(outDir, "2098-12-31.json"), content, "utf8");
+        const result = runCollector("valid-rq2", outDir, { limit: 30 });
+        assert.equal(result.status, 0, `content=${content}\n${result.stdout}\n${result.stderr}`);
+        await readFile(join(outDir, `${TEST_DATE}.json`), "utf8");
+      } finally {
+        await rm(outDir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  test("rejects disjoint hero slugs even when total hero count matches previous snapshot", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-disjoint-heroes-"));
+    try {
+      await writeFile(
+        join(outDir, "2098-12-31.json"),
+        JSON.stringify({ snapshots: [{ heroes: { genji: {}, tracer: {} } }] }),
+        "utf8"
+      );
+      const result = runCollector("valid-rq2", outDir, { limit: 30 });
+      assert.equal(result.status, 1, `${result.stdout}\n${result.stderr}`);
+      assert.match(result.stderr, /ヒーロー行の欠損を検知/);
+      await assert.rejects(readFile(join(outDir, `${TEST_DATE}.json`), "utf8"), { code: "ENOENT" });
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  test("reports HTTP 502 immediately without misreporting timeout when body.cancel stalls", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-http-cancel-"));
+    try {
+      const result = runCollector("http-502-stalled-cancel", outDir, { limit: 30, fetchTimeoutMs: 50 });
+      assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+      const payload = JSON.parse(await readFile(join(outDir, `${TEST_DATE}.json`), "utf8"));
+      assert.equal(payload.collectionQuality.failedFilters.length, 1);
+      assert.equal(payload.collectionQuality.failedFilters[0].code, "request");
+      assert.match(payload.collectionQuality.failedFilters[0].message, /HTTP 502/);
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  for (const [mode, expectedMessage] of [
+    ["primitive-rejection", /raw socket reset/],
+    ["frozen-error-rejection", /frozen transport error/],
+  ]) {
+    test(`handles ${mode} without crashing when attaching retry metadata`, async () => {
+      const outDir = await mkdtemp(join(tmpdir(), `overwatch-stats-${mode}-`));
+      try {
+        const result = runCollector(mode, outDir, { limit: 30 });
+        assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+        const payload = JSON.parse(await readFile(join(outDir, `${TEST_DATE}.json`), "utf8"));
+        assert.equal(payload.collectionQuality.failedFilters.length, 1);
+        assert.equal(payload.collectionQuality.failedFilters[0].code, "request");
+        assert.equal(payload.collectionQuality.failedFilters[0].attempts, 3);
+        assert.match(payload.collectionQuality.failedFilters[0].message, expectedMessage);
+      } finally {
+        await rm(outDir, { recursive: true, force: true });
+      }
+    });
+  }
+
+  test("computes exact decimal maxFailures without IEEE-754 undercount and rejects > 1 precision overflow", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-exact-rate-"));
+    try {
+      // 100 * 0.29 は浮動小数点だと 28.999999999999996 になり Math.floor で 28 に減るが、厳密計算では 29。
+      const exact = runCollector("selection-mismatch-persistent", outDir, {
+        limit: 100,
+        envExtra: { STATS_MAX_FAILURE_RATE: "0.29" },
+      });
+      assert.equal(exact.status, 0, `${exact.stdout}\n${exact.stderr}`);
+      assert.match(exact.stderr, /閾値内 \(<= 29 件\)/);
+
+      const gtOne = runCollector("valid-rq2", outDir, {
+        limit: 1,
+        envExtra: { STATS_MAX_FAILURE_RATE: "1.0000000000000000000001" },
+      });
+      assert.equal(gtOne.status, 1, `${gtOne.stdout}\n${gtOne.stderr}`);
+      assert.match(gtOne.stderr, /STATS_MAX_FAILURE_RATE must be a number between 0 and 1/);
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  test("handles malformed collectionQuality structures in previous snapshot during dedupe", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-bad-prev-cq-"));
+    try {
+      await writeFile(
+        join(outDir, "2098-12-31.json"),
+        JSON.stringify({
+          snapshots: [{ filters: null, heroes: { ana: {}, mercy: {} } }],
+          collectionQuality: {
+            failedFilters: [null],
+            incompleteSnapshots: [null],
+            quarantinedMaps: [null],
+          },
+        }),
+        "utf8"
+      );
+      const result = runCollector("valid-rq2", outDir, { limit: 30 });
+      assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+      await readFile(join(outDir, `${TEST_DATE}.json`), "utf8");
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  test("detects mid-run official rq flip (rq=2 -> rq=1) and recovers transitioned filters on retry pass", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-mid-run-rq-flip-"));
+    try {
+      const limit = 60;
+      const result = runCollector("mid-run-rq-flip", outDir, { limit });
+      assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+      assert.match(result.stdout, /公式競技モードを rq=2 で確定/);
+      assert.match(result.stdout, /公式競技モードの途中切替を検知: rq=2 → rq=1/);
+      assert.match(result.stdout, /再試行: 2 フィルタ/);
+      const payload = JSON.parse(await readFile(join(outDir, `${TEST_DATE}.json`), "utf8"));
+      assert.equal(payload.filterPlan.capturedFilterCount, limit);
+      assert.equal(payload.filterPlan.failedFilterCount, 0);
+      assert.equal(payload.collectionQuality.status, "complete");
+      assert.ok(
+        payload.snapshots
+          .filter((snapshot) => snapshot.filters.rq === "2")
+          .every((snapshot) => ["1", "2"].includes(new URL(snapshot.url).searchParams.get("rq")))
+      );
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  test("does not 3x-amplify pass 1 retries across every competitive filter during a start-of-run outage", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-start-outage-"));
+    try {
+      // limit=10: QP 1件(1回) + 初回競技探査 1件(3回) + 残り競技 8件(各1回) + 第2パス 10件(各2回) = 32回
+      const result = runCollector("start-outage-all-fail", outDir, { limit: 10 });
+      assert.equal(result.status, 1, `${result.stdout}\n${result.stderr}`);
+      assert.equal((result.stdout.match(/\[mock-fetch\]/g) ?? []).length, 32);
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  test("honors Retry-After header on HTTP 429 when delayMs > 0", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-retry-after-"));
+    try {
+      const startedAt = Date.now();
+      const result = runCollector("http-429-retry-after", outDir, { limit: 2, delayMs: 5 });
+      const elapsedMs = Date.now() - startedAt;
+      assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+      assert.ok(elapsedMs >= 900, `expected Retry-After wait >= 900ms, got ${elapsedMs}ms`);
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  test("detects mid-run rq flip even when official fallback also resets selected.tier to All", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-mid-run-rq-tier-reset-"));
+    try {
+      const limit = 60;
+      const result = runCollector("mid-run-rq-flip-with-tier-reset", outDir, { limit });
+      assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+      assert.match(result.stdout, /公式競技モードの途中切替を検知: rq=2 → rq=1/);
+      const payload = JSON.parse(await readFile(join(outDir, `${TEST_DATE}.json`), "utf8"));
+      assert.equal(payload.filterPlan.capturedFilterCount, limit);
+      assert.equal(payload.collectionQuality.status, "complete");
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  test("detects official rq flip occurring during pass 2 retries and recovers transition failures", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-pass2-rq-flip-"));
+    try {
+      const limit = 100;
+      const result = runCollector("pass2-rq-flip", outDir, { limit });
+      assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+      assert.match(result.stdout, /公式競技モードの途中切替を検知: rq=2 → rq=1/);
+      const payload = JSON.parse(await readFile(join(outDir, `${TEST_DATE}.json`), "utf8"));
+      // 切替を検知した3件目以降だけでなく、切替直前の2件も新 rq で救済され全件回復する。
+      assert.equal(payload.filterPlan.capturedFilterCount, limit);
+      assert.equal(payload.filterPlan.failedFilterCount, 0);
+      assert.equal(payload.collectionQuality.status, "complete");
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  test("honors Retry-After between pass 1 non-probe filters", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-retry-after-pass1-"));
+    try {
+      const startedAt = Date.now();
+      const result = runCollector("http-429-pass1-nonprobe", outDir, { limit: 4, delayMs: 5 });
+      const elapsedMs = Date.now() - startedAt;
+      assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+      assert.ok(elapsedMs >= 900, `expected pass 1 Retry-After wait >= 900ms, got ${elapsedMs}ms`);
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  test("aborts early after 60 consecutive timeouts instead of hanging through the whole matrix", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-consecutive-timeouts-"));
+    try {
+      const result = runCollector("timeout", outDir, { limit: 70, fetchTimeoutMs: 5 });
+      assert.equal(result.status, 1, `${result.stdout}\n${result.stderr}`);
+      assert.match(result.stderr, /タイムアウトが 60 回連続しました/);
+      assert.doesNotMatch(result.stdout, /再試行:/);
+      // 60フィルタ分(初回競技プローブ3回 + 他59フィルタ各1回 = 62回)で早期中断し、70件目や第2パスへ進まない。
+      assert.equal((result.stdout.match(/\[mock-fetch\]/g) ?? []).length, 62);
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  test("preserves underlying network cause code when fetch throws generic fetch failed", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-fetch-cause-"));
+    try {
+      const result = runCollector("fetch-failed-with-cause", outDir, { limit: 30 });
+      assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+      const payload = JSON.parse(await readFile(join(outDir, `${TEST_DATE}.json`), "utf8"));
+      assert.equal(payload.collectionQuality.failedFilters.length, 1);
+      assert.equal(payload.collectionQuality.failedFilters[0].code, "request");
+      assert.match(payload.collectionQuality.failedFilters[0].message, /fetch failed \(ECONNRESET\)/);
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  test("does not falsely abort as tier or rq collapse on an all-null low-sample bucket", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-all-null-low-sample-"));
+    try {
+      const limit = 60;
+      const result = runCollector("all-null-low-sample-region", outDir, { limit });
+      assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+      const payload = JSON.parse(await readFile(join(outDir, `${TEST_DATE}.json`), "utf8"));
+      assert.equal(payload.filterPlan.capturedFilterCount, limit);
+      assert.equal(payload.collectionQuality.status, "partial");
+      assert.equal(payload.collectionQuality.incompleteSnapshotCount, 10);
     } finally {
       await rm(outDir, { recursive: true, force: true });
     }
