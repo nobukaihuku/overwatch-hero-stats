@@ -164,12 +164,26 @@ const DEFAULT_DELAY_MS = parseBoundedInt(process.env.STATS_FETCH_DELAY_MS ?? "10
   max: MAX_TIMER_MS,
   description: "a non-negative integer",
 });
+// 第2パス(再試行)と rq 切替後の救済で使うタイムアウト。
 const FETCH_TIMEOUT_MS = parseBoundedInt(process.env.STATS_FETCH_TIMEOUT_MS ?? "15000", {
   name: "STATS_FETCH_TIMEOUT_MS",
   min: 1,
   max: MAX_TIMER_MS,
   description: "a positive integer",
 });
+// 第1パスのタイムアウト (2026-12-10)。実測では公式APIの不調日も応答は「数秒で返る」か
+// 「返らない」かの二極で (11-29: 成功応答は最大3.7秒・タイムアウト226件)、15秒待っても
+// ほぼ回復しない。一方タイムアウト分は第2パスでほぼ全件回復するため、第1パスは短く切り上げて
+// 第2パス (FETCH_TIMEOUT_MS) に回す。第2パスより長くはしない。
+const PASS1_FETCH_TIMEOUT_MS = Math.min(
+  parseBoundedInt(process.env.STATS_PASS1_FETCH_TIMEOUT_MS ?? "6000", {
+    name: "STATS_PASS1_FETCH_TIMEOUT_MS",
+    min: 1,
+    max: MAX_TIMER_MS,
+    description: "a positive integer",
+  }),
+  FETCH_TIMEOUT_MS
+);
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -214,9 +228,14 @@ const MIN_COVERAGE_RATE = 2 / 3;
 const MIN_HERO_COVERAGE_RATE = 2 / 3;
 const MID_RUN_RQ_REPROBE_STREAK = 3;
 const MAX_RETRY_AFTER_MS = 60_000;
-// 15秒タイムアウトが60回連続 (= 15分以上一切応答なし) なら公式メンテ/全面障害とみなし、
-// Actions の長時間ハングを防ぐため早期中断する。
-const MAX_CONSECUTIVE_TIMEOUTS = 60;
+// 第1パスのタイムアウトが基準回数連続したら公式メンテ/全面障害とみなし、Actions の長時間ハングを
+// 防ぐため早期中断する。基準は従来の「再試行タイムアウト(既定15秒) × 60回 ≒ 15分」の待ち時間を
+// 維持するよう、第1パスのタイムアウト短縮率に応じて回数を増やす (既定: 15秒/6秒 × 60 = 150回)。
+// 回数を60回のままにすると、10分程度の一時障害でも1日分を丸ごと中断してしまうため。
+const BASE_CONSECUTIVE_TIMEOUTS = 60;
+const MAX_CONSECUTIVE_TIMEOUTS = Math.ceil(
+  (BASE_CONSECUTIVE_TIMEOUTS * FETCH_TIMEOUT_MS) / PASS1_FETCH_TIMEOUT_MS
+);
 
 class OfficialFilterSelectionError extends Error {
   constructor(message) {
@@ -327,14 +346,20 @@ function buildRequest(filter, officialCompetitiveRq) {
 async function fetchOfficialResponse(
   filter,
   officialCompetitiveRq,
-  { attempts = 1, retryMissingSelection = true, retrySelectionMismatch = false, delayMs = 0 } = {}
+  {
+    attempts = 1,
+    retryMissingSelection = true,
+    retrySelectionMismatch = false,
+    delayMs = 0,
+    timeoutMs = FETCH_TIMEOUT_MS,
+  } = {}
 ) {
   const { officialFilter, url } = buildRequest(filter, officialCompetitiveRq);
   let lastError;
   let selectionMatched = false;
   for (let attempt = 1; attempt <= attempts; attempt++) {
     try {
-      const json = await fetchJsonOnce(url);
+      const json = await fetchJsonOnce(url, timeoutMs);
       assertOfficialSelection(json, officialFilter);
       selectionMatched = true;
       const parsed = parseRates(json);
@@ -377,7 +402,12 @@ async function fetchOfficialResponse(
   throw lastError;
 }
 
-async function resolveOfficialCompetitiveResponse(filter, delayMs, attemptsPerCandidate = 3) {
+async function resolveOfficialCompetitiveResponse(
+  filter,
+  delayMs,
+  attemptsPerCandidate = 3,
+  timeoutMs = FETCH_TIMEOUT_MS
+) {
   const rejected = [];
   let attempts = 0;
   for (let i = 0; i < OFFICIAL_COMPETITIVE_RQ_CANDIDATES.length; i++) {
@@ -387,6 +417,7 @@ async function resolveOfficialCompetitiveResponse(filter, delayMs, attemptsPerCa
         attempts: attemptsPerCandidate,
         retryMissingSelection: true,
         delayMs,
+        timeoutMs,
       });
       console.log(`公式競技モードを rq=${candidate} で確定`);
       return { ...response, attempts: attempts + response.attempts, officialCompetitiveRq: candidate };
@@ -404,7 +435,7 @@ async function resolveOfficialCompetitiveResponse(filter, delayMs, attemptsPerCa
       rejected.push(`rq=${candidate}: ${err.message}`);
       if (i < OFFICIAL_COMPETITIVE_RQ_CANDIDATES.length - 1) {
         console.warn(`公式競技 rq=${candidate} は選択不一致。次候補を確認します。`);
-        if (delayMs > 0) await sleep(delayMs);
+        if (delayMs > 0) await waitForNextRequestSlot(delayMs);
       }
     }
   }
@@ -427,9 +458,25 @@ function parseRetryAfterMs(headerValue) {
   return Math.min(Math.max(0, targetMs - Date.now()), MAX_RETRY_AFTER_MS);
 }
 
-async function fetchJsonOnce(url) {
+// ---------- リクエスト間隔 ----------
+// 礼儀の間隔 (delayMs) は「前回リクエストの開始」から数える (2026-12-10)。従来は応答受信後に
+// delayMs 待っていたため、実際の間隔は delayMs + 応答時間 (中央値約0.17秒) だった。開始基準でも
+// 「delayMs に1回以下」の上限は変わらず、1,920件で約5〜6分短縮できる。
+let lastRequestStartedAt = null;
+
+// 次のリクエストを送ってよい時刻まで待つ。retryAfterMs (HTTP 429/503 の Retry-After) は
+// 応答受信時点 (= 今) から数える。
+function waitForNextRequestSlot(intervalMs, retryAfterMs = 0) {
+  const remainingIntervalMs =
+    lastRequestStartedAt === null ? 0 : lastRequestStartedAt + intervalMs - Date.now();
+  const waitMs = Math.max(remainingIntervalMs, retryAfterMs, 0);
+  return waitMs > 0 ? sleep(waitMs) : Promise.resolve();
+}
+
+async function fetchJsonOnce(url, timeoutMs = FETCH_TIMEOUT_MS) {
+  lastRequestStartedAt = Date.now();
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(url, {
       signal: controller.signal,
@@ -453,7 +500,7 @@ async function fetchJsonOnce(url) {
     return await res.json();
   } catch (error) {
     if (controller.signal.aborted) {
-      const timeoutError = new Error(`公式API応答待ちが ${FETCH_TIMEOUT_MS}ms を超えました。`);
+      const timeoutError = new Error(`公式API応答待ちが ${timeoutMs}ms を超えました。`);
       timeoutError.isTimeout = true;
       throw timeoutError;
     }
@@ -531,16 +578,21 @@ function filterFailure(code, message, filter, url = null, attempts = 1) {
   return { filter, url, code, message, attempts };
 }
 
-async function fetchFilterSnapshot(filter, officialCompetitiveRq, { attempts, delayMs, resolveCompetitive = false } = {}) {
+async function fetchFilterSnapshot(
+  filter,
+  officialCompetitiveRq,
+  { attempts, delayMs, resolveCompetitive = false, timeoutMs = FETCH_TIMEOUT_MS } = {}
+) {
   let response;
   if (resolveCompetitive) {
-    response = await resolveOfficialCompetitiveResponse(filter, delayMs, attempts ?? 3);
+    response = await resolveOfficialCompetitiveResponse(filter, delayMs, attempts ?? 3, timeoutMs);
   } else {
     response = await fetchOfficialResponse(filter, officialCompetitiveRq, {
       attempts,
       retryMissingSelection: true,
       retrySelectionMismatch: true,
       delayMs,
+      timeoutMs,
     });
   }
 
@@ -941,7 +993,7 @@ function isSameExceptCapturedAt(payload, previousPayload) {
   }
 }
 
-async function tryMidRunCompetitiveRqSwitch(filter, currentCompetitiveRq, delayMs) {
+async function tryMidRunCompetitiveRqSwitch(filter, currentCompetitiveRq, delayMs, timeoutMs = FETCH_TIMEOUT_MS) {
   const alternateCandidates = OFFICIAL_COMPETITIVE_RQ_CANDIDATES.filter(
     (candidate) => candidate !== currentCompetitiveRq
   );
@@ -949,13 +1001,14 @@ async function tryMidRunCompetitiveRqSwitch(filter, currentCompetitiveRq, delayM
   let confirmedRq = null;
   let confirmedError = null;
   for (const candidate of alternateCandidates) {
-    if (delayMs > 0) await sleep(delayMs);
+    if (delayMs > 0) await waitForNextRequestSlot(delayMs);
     try {
       const altResponse = await fetchOfficialResponse(filter, candidate, {
         attempts: 1,
         retryMissingSelection: false,
         retrySelectionMismatch: false,
         delayMs,
+        timeoutMs,
       });
       extraAttempts += altResponse.attempts ?? 1;
       console.log(`公式競技モードの途中切替を検知: rq=${currentCompetitiveRq} → rq=${candidate}`);
@@ -1043,19 +1096,23 @@ async function main() {
   let consecutiveTimeouts = 0;
   const retryQueue = [];
   let selectionMismatchCount = 0;
-  console.log(`取得予定: ${activeFilters.length}/${FILTERS.length} スナップショット (delay ${delayMs}ms)`);
+  console.log(
+    `取得予定: ${activeFilters.length}/${FILTERS.length} スナップショット (開始間隔 ${delayMs}ms / ` +
+      `タイムアウト 第1パス ${PASS1_FETCH_TIMEOUT_MS}ms・再試行 ${FETCH_TIMEOUT_MS}ms)`
+  );
   for (let i = 0; i < activeFilters.length; i++) {
     const filter = activeFilters[i];
     const label = filterLabel(filter);
     const resolvingCompetitive = filter.rq === CANONICAL_COMPETITIVE_RQ && officialCompetitiveRq === null;
     const pass1Attempts = resolvingCompetitive && !competitiveProbeAttempted ? 3 : 1;
     if (resolvingCompetitive) competitiveProbeAttempted = true;
-    let nextDelayMs = delayMs;
+    let retryAfterMs = 0;
     try {
       const result = await fetchFilterSnapshot(filter, officialCompetitiveRq, {
         attempts: pass1Attempts,
         delayMs,
         resolveCompetitive: resolvingCompetitive,
+        timeoutMs: PASS1_FETCH_TIMEOUT_MS,
       });
       officialCompetitiveRq = result.officialCompetitiveRq ?? officialCompetitiveRq;
       consecutiveTimeouts = 0;
@@ -1067,7 +1124,7 @@ async function main() {
       snapshots.push(result.snapshot);
     } catch (err) {
       if (err.officialCompetitiveRq) officialCompetitiveRq = err.officialCompetitiveRq;
-      if (err.retryAfterMs) nextDelayMs = Math.max(nextDelayMs, err.retryAfterMs);
+      if (err.retryAfterMs) retryAfterMs = err.retryAfterMs;
       consecutiveTimeouts = err.isTimeout ? consecutiveTimeouts + 1 : 0;
       // 競技 rq 候補がすべて選択不一致で確定できない場合だけ即時中断。
       // missing-selected や通常フィルタの選択不一致は他の失敗と同様に第2パスで再試行し、
@@ -1100,7 +1157,12 @@ async function main() {
         consecutiveRqOnlyMismatches >= MID_RUN_RQ_REPROBE_STREAK &&
         !midRunReprobeExhausted
       ) {
-        const probe = await tryMidRunCompetitiveRqSwitch(filter, officialCompetitiveRq, delayMs);
+        const probe = await tryMidRunCompetitiveRqSwitch(
+          filter,
+          officialCompetitiveRq,
+          delayMs,
+          PASS1_FETCH_TIMEOUT_MS
+        );
         totalAttempts += probe.extraAttempts;
         if (probe.switched) {
           officialCompetitiveRq = probe.officialCompetitiveRq;
@@ -1150,11 +1212,12 @@ async function main() {
         }
       }
     }
-    if (i < activeFilters.length - 1 && delayMs > 0) await sleep(nextDelayMs); // 礼儀: フィルタ間に間隔
+    // 礼儀: フィルタ間は前回リクエスト開始から delayMs 以上空ける
+    if (i < activeFilters.length - 1 && delayMs > 0) await waitForNextRequestSlot(delayMs, retryAfterMs);
   }
 
   if (retryQueue.length > 0) {
-    if (delayMs > 0) await sleep(delayMs); // 礼儀: 第1パス末尾と第2パス先頭の間も間隔を空ける
+    if (delayMs > 0) await waitForNextRequestSlot(delayMs); // 礼儀: 第1パス末尾と第2パス先頭の間も間隔を空ける
     console.log(`\n再試行: ${retryQueue.length} フィルタ (各フィルタ残り2回まで)`);
     let pass2RqMismatchStreak = 0;
     let pass2ReprobeExhausted = false;
@@ -1167,12 +1230,13 @@ async function main() {
       // そのままだと rq=null を公式へ送ってしまい、必ず選択不一致で中断していた。
       const resolvingCompetitive =
         failure.filter.rq === CANONICAL_COMPETITIVE_RQ && officialCompetitiveRq === null;
-      let nextDelayMs = delayMs;
+      let retryAfterMs = 0;
       try {
         const result = await fetchFilterSnapshot(failure.filter, officialCompetitiveRq, {
           attempts: 2,
           delayMs,
           resolveCompetitive: resolvingCompetitive,
+          timeoutMs: FETCH_TIMEOUT_MS,
         });
         officialCompetitiveRq = result.officialCompetitiveRq ?? officialCompetitiveRq;
         if (failure.filter.rq === CANONICAL_COMPETITIVE_RQ) {
@@ -1186,7 +1250,7 @@ async function main() {
         console.log(`  ↻ ${label}: 再試行成功 (${result.snapshot.heroCount} 件)`);
       } catch (err) {
         if (err.officialCompetitiveRq) officialCompetitiveRq = err.officialCompetitiveRq;
-        if (err.retryAfterMs) nextDelayMs = Math.max(nextDelayMs, err.retryAfterMs);
+        if (err.retryAfterMs) retryAfterMs = err.retryAfterMs;
         if (
           err instanceof OfficialFilterSelectionError &&
           !(err instanceof OfficialFilterSelectionMissingError) &&
@@ -1216,7 +1280,12 @@ async function main() {
           pass2RqMismatchStreak >= MID_RUN_RQ_REPROBE_STREAK &&
           !pass2ReprobeExhausted
         ) {
-          const probe = await tryMidRunCompetitiveRqSwitch(failure.filter, officialCompetitiveRq, delayMs);
+          const probe = await tryMidRunCompetitiveRqSwitch(
+            failure.filter,
+            officialCompetitiveRq,
+            delayMs,
+            FETCH_TIMEOUT_MS
+          );
           addedAttempts += probe.extraAttempts;
           if (probe.switched) {
             officialCompetitiveRq = probe.officialCompetitiveRq;
@@ -1253,20 +1322,21 @@ async function main() {
           console.error(`  ✗ ${label}: 再試行後も取得失敗 — ${failure.message}`);
         }
       }
-      if (i < retryQueue.length - 1 && delayMs > 0) await sleep(nextDelayMs);
+      if (i < retryQueue.length - 1 && delayMs > 0) await waitForNextRequestSlot(delayMs, retryAfterMs);
     }
 
     // 第2パス中に公式 rq が切り替わった場合、切替直前に旧 rq で落ちた最大2件も新 rq で1回救済する。
     for (let i = 0; i < pass2ExtraRetries.length; i++) {
       const failure = pass2ExtraRetries[i];
       if (!failures.includes(failure)) continue;
-      if (delayMs > 0) await sleep(delayMs);
+      if (delayMs > 0) await waitForNextRequestSlot(delayMs);
       const label = filterLabel(failure.filter);
       try {
         const result = await fetchFilterSnapshot(failure.filter, officialCompetitiveRq, {
           attempts: 1,
           delayMs,
           resolveCompetitive: false,
+          timeoutMs: FETCH_TIMEOUT_MS,
         });
         const index = failures.indexOf(failure);
         if (index >= 0) failures.splice(index, 1);

@@ -17,7 +17,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 180
     env:
-      STATS_FETCH_DELAY_MS: "1000"   # 公式サイトへの礼儀: 1req/秒
+      STATS_FETCH_DELAY_MS: "1000"   # 公式サイトへの礼儀: リクエスト開始間隔1秒 (1req/秒以下)
+      STATS_PASS1_FETCH_TIMEOUT_MS: "6000"   # 第1パスは短く切り上げ、第2パスへ回す
+      STATS_FETCH_TIMEOUT_MS: "15000"        # 第2パス (再試行) は従来どおり15秒待つ
       STATS_OUT_DIR: "hero-stats"    # このリポジトリでは hero-stats/ に出力
     steps:
       - uses: actions/checkout@v5

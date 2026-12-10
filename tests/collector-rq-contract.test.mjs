@@ -39,6 +39,27 @@ if (MOCK_MODE) {
     const urlAttempts = (requestsByUrl.get(url.href) ?? 0) + 1;
     requestsByUrl.set(url.href, urlAttempts);
 
+    // 中断可能な応答遅延。収集側の AbortController によるタイムアウトをそのまま再現する。
+    const respondAfter = (ms) => new Promise((resolve, reject) => {
+      const signal = init.signal;
+      const timer = setTimeout(resolve, ms);
+      if (!signal) return;
+      const abort = () => {
+        clearTimeout(timer);
+        reject(signal.reason ?? new DOMException("aborted", "AbortError"));
+      };
+      if (signal.aborted) abort();
+      else signal.addEventListener("abort", abort, { once: true });
+    });
+    if (MOCK_MODE === "latency") {
+      console.log(`[mock-start] ${Date.now()}`);
+      await respondAfter(300);
+    }
+    // Bronze だけ常に300msかかる。第1パスの短いタイムアウトでは落ち、第2パスでは回復する。
+    if (MOCK_MODE === "slow-bronze" && url.searchParams.get("tier") === "Bronze") {
+      await respondAfter(300);
+    }
+
     if (MOCK_MODE === "timeout") {
       return await new Promise((_, reject) => {
         const signal = init.signal;
@@ -1168,6 +1189,99 @@ if (MOCK_MODE) {
       assert.equal(payload.filterPlan.capturedFilterCount, limit);
       assert.equal(payload.collectionQuality.status, "partial");
       assert.equal(payload.collectionQuality.incompleteSnapshotCount, 10);
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  test("uses the short pass 1 timeout and the full timeout for pass 2 retries", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-pass1-timeout-"));
+    try {
+      const result = runCollector("slow-bronze", outDir, {
+        limit: FILTERS_PER_INPUT_MAP_REGION,
+        fetchTimeoutMs: 3000,
+        envExtra: { STATS_PASS1_FETCH_TIMEOUT_MS: "50" },
+      });
+      assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+      // 第1パスは50msで切り上げ、第2パスは3000msまで待って300msの応答を回収する。
+      assert.match(result.stderr, /公式API応答待ちが 50ms を超えました/);
+      assert.doesNotMatch(result.stderr, /3000ms を超えました/);
+      assert.match(result.stdout, /Bronze: 再試行成功/);
+      assert.equal((result.stdout.match(/\[mock-fetch\]/g) ?? []).length, FILTERS_PER_INPUT_MAP_REGION + 1);
+      const payload = JSON.parse(await readFile(join(outDir, `${TEST_DATE}.json`), "utf8"));
+      assert.equal(payload.filterPlan.capturedFilterCount, FILTERS_PER_INPUT_MAP_REGION);
+      assert.equal(payload.filterPlan.failedFilterCount, 0);
+      assert.equal(payload.collectionQuality.status, "complete");
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  test("caps the pass 1 timeout at STATS_FETCH_TIMEOUT_MS", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-pass1-timeout-cap-"));
+    try {
+      const result = runCollector("timeout", outDir, {
+        limit: 1,
+        fetchTimeoutMs: 20,
+        envExtra: { STATS_PASS1_FETCH_TIMEOUT_MS: "5000" },
+      });
+      assert.equal(result.status, 1, `${result.stdout}\n${result.stderr}`);
+      assert.match(result.stderr, /公式API応答待ちが 20ms を超えました/);
+      assert.doesNotMatch(result.stderr, /5000ms/);
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  for (const value of ["0", "-1", "abc", "1.5", "2147483648"]) {
+    test(`rejects invalid STATS_PASS1_FETCH_TIMEOUT_MS=${value}`, async () => {
+      const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-pass1-timeout-invalid-"));
+      try {
+        const result = runCollector("valid-rq2", outDir, {
+          limit: 1,
+          envExtra: { STATS_PASS1_FETCH_TIMEOUT_MS: value },
+        });
+        assert.equal(result.status, 1, `${result.stdout}\n${result.stderr}`);
+        assert.match(result.stderr, /STATS_PASS1_FETCH_TIMEOUT_MS must be a positive integer/);
+      } finally {
+        await rm(outDir, { recursive: true, force: true });
+      }
+    });
+  }
+
+  test("scales the consecutive timeout limit when pass 1 uses a shorter timeout", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-consecutive-timeouts-scaled-"));
+    try {
+      // 再試行10ms / 第1パス5ms → 待ち時間を従来(60回分)と揃えるため 60 × 10 / 5 = 120 回で中断。
+      const result = runCollector("timeout", outDir, {
+        limit: 130,
+        fetchTimeoutMs: 10,
+        envExtra: { STATS_PASS1_FETCH_TIMEOUT_MS: "5" },
+      });
+      assert.equal(result.status, 1, `${result.stdout}\n${result.stderr}`);
+      assert.match(result.stderr, /タイムアウトが 120 回連続しました/);
+      assert.doesNotMatch(result.stdout, /再試行:/);
+      assert.equal((result.stdout.match(/\[mock-fetch\]/g) ?? []).length, 122);
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  test("paces requests by start time so response latency counts toward the delay", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-pacing-"));
+    try {
+      const delayMs = 400;
+      const result = runCollector("latency", outDir, { limit: 6, delayMs });
+      assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+      const starts = [...result.stdout.matchAll(/\[mock-start\] (\d+)/g)].map((m) => Number(m[1]));
+      assert.equal(starts.length, 6);
+      const gaps = starts.slice(1).map((t, i) => t - starts[i]);
+      // 上限 (delayMs に1回) は守る。タイマー/時計の丸め分だけ許容する。
+      assert.ok(Math.min(...gaps) >= delayMs - 10, `gaps below delay: ${gaps.join(", ")}`);
+      // 応答300msを待ち時間に含めるため、旧方式 (応答後に400ms = 700ms以上) より短い。
+      const sorted = [...gaps].sort((a, b) => a - b);
+      const median = sorted[Math.floor(sorted.length / 2)];
+      assert.ok(median < 600, `expected start-based pacing (~${delayMs}ms), got gaps ${gaps.join(", ")}`);
     } finally {
       await rm(outDir, { recursive: true, force: true });
     }
