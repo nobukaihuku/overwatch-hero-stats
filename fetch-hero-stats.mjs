@@ -44,7 +44,7 @@
 //       npm run stats:fetch -- --dry --limit=5 --delay-ms=0  (短い検証用)
 //       npm run stats:fetch -- --pretty  (読みやすい整形JSONで保存)
 
-import { writeFileSync, mkdirSync, readFileSync, readdirSync, statSync, renameSync, rmSync } from "node:fs";
+import { writeFileSync, mkdirSync, readFileSync, readdirSync, statSync, renameSync, rmSync, appendFileSync } from "node:fs";
 import { resolve, dirname, basename } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -475,6 +475,7 @@ function waitForNextRequestSlot(intervalMs, retryAfterMs = 0) {
 
 async function fetchJsonOnce(url, timeoutMs = FETCH_TIMEOUT_MS) {
   lastRequestStartedAt = Date.now();
+  runStats.requests += 1;
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -502,6 +503,7 @@ async function fetchJsonOnce(url, timeoutMs = FETCH_TIMEOUT_MS) {
     if (controller.signal.aborted) {
       const timeoutError = new Error(`公式API応答待ちが ${timeoutMs}ms を超えました。`);
       timeoutError.isTimeout = true;
+      runStats.timeouts += 1;
       throw timeoutError;
     }
     if (error instanceof Error && error.message === "fetch failed" && error.cause) {
@@ -1042,8 +1044,176 @@ async function tryMidRunCompetitiveRqSwitch(filter, currentCompetitiveRq, delayM
   };
 }
 
+// ---------- 未更新の早期判定 (2026-12-10) ----------
+// 前回と完全に同じデータの日は約12%あり、従来は1,920件を取り切ってから重複として破棄していた。
+// 第1パスで all-maps (両入力×3地域×10 = 60条件) を先に取得し、前回と同一かを判定する。
+// 過去データ (114日分) では all-maps が同一なのに個別マップが変わった日が2日 (各1条件) あったため、
+// 既定は「判定を記録するだけ」で全件取得を続け、最終の重複判定と照合して精度を検証する。
+// STATS_EARLY_SKIP_UNCHANGED=1 のときだけ、同一判定で取得を打ち切る (保存しない)。
+function parseEarlySkipSetting(raw) {
+  const value = (raw ?? "").trim();
+  if (value === "" || value === "0") return false;
+  if (value === "1") return true;
+  throw new Error("STATS_EARLY_SKIP_UNCHANGED must be 0 or 1.");
+}
+
+function isEarlyCheckFilter(filter) {
+  return filter.map === "all-maps";
+}
+
+function sameFilterPlanShape(previousPlan) {
+  if (!previousPlan || typeof previousPlan !== "object") return false;
+  const current = { inputs: INPUTS, maps: MAPS, regions: REGIONS, role: ROLE, modeTiers: MODE_TIERS };
+  const previous = {
+    inputs: previousPlan.inputs,
+    maps: previousPlan.maps,
+    regions: previousPlan.regions,
+    role: previousPlan.role,
+    modeTiers: previousPlan.modeTiers,
+  };
+  return JSON.stringify(canonicalizeValue(current)) === JSON.stringify(canonicalizeValue(previous));
+}
+
+// 省略してよいのは「前回が同じ構成・失敗なしの完全な取得で、all-maps が全条件一致した」ときだけ。
+// 前回に失敗フィルタがある場合は、全件取得すればより完全なデータを保存できるため省略しない。
+function checkUnchangedEarly({ earlyCheckFilters, snapshots, failures, previousPayload, previousPath, activeFilterCount }) {
+  const unavailable = (reason) => ({ verdict: "unavailable", reason, checked: earlyCheckFilters.length });
+  if (!previousPayload || !Array.isArray(previousPayload.snapshots)) return unavailable("前回スナップショットなし");
+  const plan = previousPayload.filterPlan;
+  if (!sameFilterPlanShape(plan)) return unavailable("前回と収集構成が異なる");
+  if (
+    plan.capturedFilterCount !== activeFilterCount ||
+    plan.failedFilterCount !== 0 ||
+    (plan.quarantinedMapCount ?? 0) !== 0
+  ) {
+    return unavailable("前回が部分取得");
+  }
+  const failedKeys = new Set(failures.map((failure) => filterKey(failure.filter)));
+  if (earlyCheckFilters.some((filter) => failedKeys.has(filterKey(filter)))) {
+    return unavailable("判定用 all-maps の取得失敗あり");
+  }
+  const previousByKey = new Map();
+  for (const snapshot of previousPayload.snapshots) {
+    if (!snapshot?.filters || !snapshot?.heroes) continue;
+    previousByKey.set(filterKey(snapshot.filters), heroesSignature(snapshot.heroes));
+  }
+  const currentByKey = new Map(snapshots.map((snapshot) => [filterKey(snapshot.filters), snapshot]));
+  let changed = 0;
+  for (const filter of earlyCheckFilters) {
+    const key = filterKey(filter);
+    const current = currentByKey.get(key);
+    if (!current || previousByKey.get(key) !== heroesSignature(current.heroes)) changed += 1;
+  }
+  return {
+    verdict: changed === 0 ? "same" : "changed",
+    checked: earlyCheckFilters.length,
+    changed,
+    previousFile: basename(previousPath),
+  };
+}
+
+function describeEarlyCheck(check, enabled) {
+  if (!check) return "未実施";
+  if (check.verdict === "unavailable") return `判定不可 (${check.reason})`;
+  if (check.verdict === "changed") {
+    return `変化あり (all-maps ${check.changed}/${check.checked} 条件が ${check.previousFile} と異なる)`;
+  }
+  return enabled
+    ? `同一 (all-maps ${check.checked} 条件が ${check.previousFile} と一致)`
+    : `同一 (all-maps ${check.checked} 条件が ${check.previousFile} と一致。記録のみで全件取得を続けます` +
+        "。STATS_EARLY_SKIP_UNCHANGED=1 なら省略)";
+}
+
+// ---------- 実行結果の要約 (2026-12-10) ----------
+// 効果確認をログのダウンロードなしで行えるよう、所要時間・タイムアウト数・結果を最後に出力する。
+// GitHub Actions では GITHUB_STEP_SUMMARY に Markdown 表として書き出し、実行画面に表示される。
+const runStats = {
+  startedAt: Date.now(),
+  pass1EndedAt: null,
+  requests: 0,
+  timeouts: 0,
+  pass1Failures: 0,
+  pass2Recovered: 0,
+  snapshotCount: null,
+  failedFilterCount: null,
+  outcome: null,
+  outcomeDetail: "",
+  savedFile: null,
+  earlyCheck: null,
+  earlySkipEnabled: false,
+};
+
+const OUTCOME_LABELS = {
+  saved: "保存した",
+  "dedupe-skip": "前回と同一のため保存なし",
+  "early-skip": "未更新の早期判定で取得を省略 (保存なし)",
+  dry: "--dry (保存なし)",
+  aborted: "中断 (保存なし)",
+  error: "エラー (保存なし)",
+};
+
+function formatMinutes(ms) {
+  return `${(ms / 60_000).toFixed(1)} 分`;
+}
+
+function writeRunSummary() {
+  try {
+    const endedAt = Date.now();
+    const outcome = OUTCOME_LABELS[runStats.outcome] ?? "不明";
+    const detail = [
+      runStats.savedFile,
+      runStats.snapshotCount != null && runStats.outcome !== "early-skip" ? `${runStats.snapshotCount} スナップショット` : null,
+      runStats.outcomeDetail || null,
+    ].filter(Boolean).join(" / ");
+    const early = describeEarlyCheck(runStats.earlyCheck, runStats.earlySkipEnabled);
+    const finalSame = runStats.earlyCheck?.finalSame;
+    const earlyVerification =
+      finalSame === undefined
+        ? ""
+        : ` → 最終判定 ${finalSame ? "同一" : "変化あり"} (${
+            (runStats.earlyCheck.verdict === "same") === finalSame ? "一致" : "不一致"
+          })`;
+    const rows = [
+      ["結果", detail ? `${outcome} (${detail})` : outcome],
+      [
+        "所要時間",
+        `${formatMinutes(endedAt - runStats.startedAt)}` +
+          (runStats.pass1EndedAt ? ` (第1パス ${formatMinutes(runStats.pass1EndedAt - runStats.startedAt)})` : ""),
+      ],
+      ["リクエスト数", String(runStats.requests)],
+      ["タイムアウト", String(runStats.timeouts)],
+      ["第1パスの失敗 → 第2パスで回復", `${runStats.pass1Failures} → ${runStats.pass2Recovered}`],
+      ["最終的な失敗フィルタ", runStats.failedFilterCount == null ? "-" : String(runStats.failedFilterCount)],
+      ["未更新の早期判定", `${early}${earlyVerification}`],
+      [
+        "設定",
+        `開始間隔 ${runStats.delayMs ?? DEFAULT_DELAY_MS}ms / タイムアウト ${PASS1_FETCH_TIMEOUT_MS}ms・${FETCH_TIMEOUT_MS}ms / ` +
+          `早期省略 ${runStats.earlySkipEnabled ? "有効" : "無効 (記録のみ)"}`,
+      ],
+    ];
+    console.log("\n=== 実行結果の要約 ===");
+    for (const [key, value] of rows) console.log(`${key}：${value}`);
+    const summaryPath = process.env.GITHUB_STEP_SUMMARY;
+    if (summaryPath) {
+      const escape = (text) => String(text).replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
+      const markdown = [
+        "### ヒーロー統計の収集結果",
+        "",
+        "| 項目 | 値 |",
+        "|---|---|",
+        ...rows.map(([key, value]) => `| ${escape(key)} | ${escape(value)} |`),
+        "",
+      ].join("\n");
+      appendFileSync(summaryPath, `${markdown}\n`, "utf8");
+    }
+  } catch (err) {
+    console.warn(`⚠ 実行結果の要約を出力できませんでした: ${err?.message ?? err}`);
+  }
+}
+
 async function main() {
   const { dry, pretty, limit, delayMs } = parseCliArgs(process.argv.slice(2));
+  runStats.delayMs = delayMs;
   const capturedAt = new Date().toISOString();
   // STATS_DATE_OVERRIDE は重複排除の動作検証用 (通常運用では使わない)
   const date = (() => {
@@ -1061,6 +1231,11 @@ async function main() {
     return trimmed;
   })();
   const activeFilters = FILTERS.slice(0, limit);
+  const earlySkipEnabled = parseEarlySkipSetting(process.env.STATS_EARLY_SKIP_UNCHANGED);
+  runStats.earlySkipEnabled = earlySkipEnabled;
+  // 重複排除・前回比の品質チェック・未更新の早期判定で使う直前スナップショット。
+  const previousPath = findLatestSnapshotPath(OUT_DIR, date);
+  const previousPayload = readJsonFile(previousPath);
 
   // 失敗許容: 一部フィルタが失敗しても、割合が閾値以内なら「除外して保存」する。
   // (1,920件のライブ取得では単発の通信/パース差が起きやすく、1件でも中断だと丸ごと1日分を失うため。)
@@ -1100,8 +1275,11 @@ async function main() {
     `取得予定: ${activeFilters.length}/${FILTERS.length} スナップショット (開始間隔 ${delayMs}ms / ` +
       `タイムアウト 第1パス ${PASS1_FETCH_TIMEOUT_MS}ms・再試行 ${FETCH_TIMEOUT_MS}ms)`
   );
-  for (let i = 0; i < activeFilters.length; i++) {
-    const filter = activeFilters[i];
+  // 第1パスは all-maps (早期判定用) を先に取得する。保存順は最後に FILTERS の定義順へ並べ替える。
+  const earlyCheckFilters = activeFilters.filter(isEarlyCheckFilter);
+  const pass1Order = [...earlyCheckFilters, ...activeFilters.filter((filter) => !isEarlyCheckFilter(filter))];
+  for (let i = 0; i < pass1Order.length; i++) {
+    const filter = pass1Order[i];
     const label = filterLabel(filter);
     const resolvingCompetitive = filter.rq === CANONICAL_COMPETITIVE_RQ && officialCompetitiveRq === null;
     const pass1Attempts = resolvingCompetitive && !competitiveProbeAttempted ? 3 : 1;
@@ -1212,9 +1390,32 @@ async function main() {
         }
       }
     }
+    if (earlyCheckFilters.length > 0 && i === earlyCheckFilters.length - 1) {
+      const check = checkUnchangedEarly({
+        earlyCheckFilters,
+        snapshots,
+        failures,
+        previousPayload,
+        previousPath,
+        activeFilterCount: activeFilters.length,
+      });
+      runStats.earlyCheck = check;
+      if (check.verdict === "same" && earlySkipEnabled && !dry) {
+        console.log(
+          `\n未更新の早期判定: all-maps ${earlyCheckFilters.length} 条件が ${basename(previousPath)} と同一のため、` +
+            `残り ${pass1Order.length - earlyCheckFilters.length} 条件の取得を省略します (保存しません)。`
+        );
+        runStats.outcome = "early-skip";
+        runStats.pass1EndedAt = Date.now();
+        return;
+      }
+      console.log(`\n未更新の早期判定: ${describeEarlyCheck(check, earlySkipEnabled)}\n`);
+    }
     // 礼儀: フィルタ間は前回リクエスト開始から delayMs 以上空ける
-    if (i < activeFilters.length - 1 && delayMs > 0) await waitForNextRequestSlot(delayMs, retryAfterMs);
+    if (i < pass1Order.length - 1 && delayMs > 0) await waitForNextRequestSlot(delayMs, retryAfterMs);
   }
+  runStats.pass1EndedAt = Date.now();
+  runStats.pass1Failures = retryQueue.length;
 
   if (retryQueue.length > 0) {
     if (delayMs > 0) await waitForNextRequestSlot(delayMs); // 礼儀: 第1パス末尾と第2パス先頭の間も間隔を空ける
@@ -1247,6 +1448,7 @@ async function main() {
         const index = failures.indexOf(failure);
         if (index >= 0) failures.splice(index, 1);
         snapshots.push(result.snapshot);
+        runStats.pass2Recovered += 1;
         console.log(`  ↻ ${label}: 再試行成功 (${result.snapshot.heroCount} 件)`);
       } catch (err) {
         if (err.officialCompetitiveRq) officialCompetitiveRq = err.officialCompetitiveRq;
@@ -1296,6 +1498,7 @@ async function main() {
             const index = failures.indexOf(failure);
             if (index >= 0) failures.splice(index, 1);
             snapshots.push(probe.snapshot);
+            runStats.pass2Recovered += 1;
             console.log(`  ↻ ${label}: 再試行成功 (${probe.snapshot.heroCount} 件 / rq=${officialCompetitiveRq} へ切替)`);
             recoveredViaRqSwitch = true;
           } else if (probe.officialCompetitiveRq) {
@@ -1341,6 +1544,7 @@ async function main() {
         const index = failures.indexOf(failure);
         if (index >= 0) failures.splice(index, 1);
         snapshots.push(result.snapshot);
+        runStats.pass2Recovered += 1;
         console.log(`  ↻ ${label}: rq=${officialCompetitiveRq} 切替後の再試行成功 (${result.snapshot.heroCount} 件)`);
       } catch (err) {
         failure.code = errorCodeOf(err);
@@ -1367,8 +1571,6 @@ async function main() {
     throw new CollectionAbortError("all maps quarantined");
   }
 
-  const previousPath = findLatestSnapshotPath(OUT_DIR, date);
-  const previousPayload = readJsonFile(previousPath);
   assertHeroAvailability(snapshots, previousPayload);
   const coverage = assertCoverage(quarantine.activeFilters, snapshots);
   assertTierAxisNotCollapsed(snapshots);
@@ -1415,6 +1617,25 @@ async function main() {
     collectionQuality,
     snapshots,
   };
+  runStats.snapshotCount = snapshots.length;
+  runStats.failedFilterCount = failures.length;
+
+  // 重複排除: 直近スナップショットと capturedAt 以外が同一なら保存しない。
+  // --limit の部分取得は snapshots 件数や filterPlan.capturedFilterCount が変わるため、
+  // フル取得の前日分と誤って同一視されることはない。
+  const sameAsPrevious = Boolean(previousPath) && isSameExceptCapturedAt(payload, previousPayload);
+  if (runStats.earlyCheck && runStats.earlyCheck.verdict !== "unavailable") {
+    runStats.earlyCheck.finalSame = sameAsPrevious;
+    const early = runStats.earlyCheck.verdict === "same";
+    console.log(
+      `\n早期判定の検証: 早期=${early ? "同一" : "変化あり"} / 最終=${sameAsPrevious ? "同一" : "変化あり"} → ` +
+        (early === sameAsPrevious
+          ? "一致"
+          : early
+            ? "不一致 (早期省略していたら変化を取り逃していた)"
+            : "不一致 (省略できたが全件取得した。データ欠落はない)")
+    );
+  }
 
   if (dry) {
     const fmt = (v) => (v == null ? "-" : `${v}%`);
@@ -1424,16 +1645,15 @@ async function main() {
     for (const [slug, v] of Object.entries(first.heroes).slice(0, 5)) {
       console.log(`    ${slug.padEnd(14)} win ${fmt(v.win)}  pick ${fmt(v.pick)}  ban ${fmt(v.ban)}`);
     }
+    runStats.outcome = "dry";
     return;
   }
 
-  // 重複排除: 直近スナップショットと capturedAt 以外が同一なら保存しない。
-  // --limit の部分取得は snapshots 件数や filterPlan.capturedFilterCount が変わるため、
-  // フル取得の前日分と誤って同一視されることはない。
-  if (previousPath && isSameExceptCapturedAt(payload, previousPayload)) {
+  if (sameAsPrevious) {
     console.log(
       `\n重複排除: ${basename(previousPath)} とデータ同一 (capturedAt のみ差分) のため保存をスキップします。`
     );
+    runStats.outcome = "dedupe-skip";
     return;
   }
 
@@ -1447,10 +1667,16 @@ async function main() {
     rmSync(tmpPath, { force: true });
     throw err;
   }
+  runStats.outcome = "saved";
+  runStats.savedFile = basename(outPath);
   console.log(`\n保存: ${outPath} (${snapshots.length} スナップショット)`);
 }
 
-main().catch((err) => {
-  if (!(err instanceof CollectionAbortError)) console.error(err);
-  process.exitCode = 1;
-});
+main()
+  .catch((err) => {
+    if (!(err instanceof CollectionAbortError)) console.error(err);
+    runStats.outcome = err instanceof CollectionAbortError ? "aborted" : "error";
+    runStats.outcomeDetail = err instanceof Error ? err.message : String(err);
+    process.exitCode = 1;
+  })
+  .finally(writeRunSummary);

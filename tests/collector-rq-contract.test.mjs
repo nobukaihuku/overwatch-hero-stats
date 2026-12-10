@@ -1286,4 +1286,150 @@ if (MOCK_MODE) {
       await rm(outDir, { recursive: true, force: true });
     }
   });
+
+  // 未更新の早期判定: 前回分 (2098-12-31) を保存してから TEST_DATE を収集する。
+  const EARLY_LIMIT = FILTERS_PER_INPUT_MAP * 2; // PC/all-maps 30 + PC/antarctic-peninsula 30
+  const EARLY_CHECK_COUNT = FILTERS_PER_INPUT_MAP; // all-maps 分
+  async function seedPreviousSnapshot(outDir, mode = "valid-rq2") {
+    const seeded = runCollector(mode, outDir, {
+      limit: EARLY_LIMIT,
+      envExtra: { STATS_DATE_OVERRIDE: "2098-12-31" },
+    });
+    assert.equal(seeded.status, 0, `${seeded.stdout}\n${seeded.stderr}`);
+    await readFile(join(outDir, "2098-12-31.json"), "utf8");
+  }
+  const mockFetchCount = (result) => (result.stdout.match(/\[mock-fetch\]/g) ?? []).length;
+
+  test("early unchanged check only records its verdict by default and still collects everything", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-early-log-only-"));
+    try {
+      await seedPreviousSnapshot(outDir);
+      const result = runCollector("valid-rq2", outDir, { limit: EARLY_LIMIT });
+      assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+      assert.match(result.stdout, /未更新の早期判定: 同一 \(all-maps 30 条件が 2098-12-31\.json と一致。記録のみ/);
+      assert.equal(mockFetchCount(result), EARLY_LIMIT);
+      assert.match(result.stdout, /早期判定の検証: 早期=同一 \/ 最終=同一 → 一致/);
+      assert.match(result.stdout, /重複排除/);
+      await assert.rejects(readFile(join(outDir, `${TEST_DATE}.json`), "utf8"), { code: "ENOENT" });
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  test("STATS_EARLY_SKIP_UNCHANGED=1 stops after the all-maps filters when they match the previous snapshot", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-early-skip-"));
+    try {
+      await seedPreviousSnapshot(outDir);
+      const result = runCollector("valid-rq2", outDir, {
+        limit: EARLY_LIMIT,
+        envExtra: { STATS_EARLY_SKIP_UNCHANGED: "1" },
+      });
+      assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+      assert.match(result.stdout, /残り 30 条件の取得を省略します/);
+      assert.equal(mockFetchCount(result), EARLY_CHECK_COUNT);
+      assert.match(result.stdout, /結果：未更新の早期判定で取得を省略/);
+      await assert.rejects(readFile(join(outDir, `${TEST_DATE}.json`), "utf8"), { code: "ENOENT" });
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  test("early unchanged check keeps collecting and saves when all-maps changed", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-early-changed-"));
+    try {
+      // 前回はQPのBAN率が null。今回は 0 になるため QP の all-maps 3条件が変化する。
+      await seedPreviousSnapshot(outDir, "dry-null-ban");
+      const result = runCollector("valid-rq2", outDir, {
+        limit: EARLY_LIMIT,
+        envExtra: { STATS_EARLY_SKIP_UNCHANGED: "1" },
+      });
+      assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+      assert.match(result.stdout, /未更新の早期判定: 変化あり \(all-maps 3\/30 条件/);
+      assert.equal(mockFetchCount(result), EARLY_LIMIT);
+      assert.match(result.stdout, /早期判定の検証: 早期=変化あり \/ 最終=変化あり → 一致/);
+      const payload = JSON.parse(await readFile(join(outDir, `${TEST_DATE}.json`), "utf8"));
+      assert.equal(payload.filterPlan.capturedFilterCount, EARLY_LIMIT);
+      // 保存順は取得順 (all-maps 優先) ではなく FILTERS の定義順を維持する。
+      assert.deepEqual(
+        payload.snapshots.slice(0, 2).map((snapshot) => [snapshot.filters.map, snapshot.filters.rq, snapshot.filters.tier]),
+        [["all-maps", "0", "All"], ["all-maps", "2", "All"]]
+      );
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  test("early unchanged check does not skip when the previous snapshot was partial", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-early-partial-"));
+    try {
+      await seedPreviousSnapshot(outDir);
+      const previousPath = join(outDir, "2098-12-31.json");
+      const previous = JSON.parse(await readFile(previousPath, "utf8"));
+      previous.filterPlan.failedFilterCount = 1;
+      await writeFile(previousPath, JSON.stringify(previous));
+      const result = runCollector("valid-rq2", outDir, {
+        limit: EARLY_LIMIT,
+        envExtra: { STATS_EARLY_SKIP_UNCHANGED: "1" },
+      });
+      assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+      assert.match(result.stdout, /未更新の早期判定: 判定不可 \(前回が部分取得\)/);
+      assert.equal(mockFetchCount(result), EARLY_LIMIT);
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects invalid STATS_EARLY_SKIP_UNCHANGED", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-early-invalid-"));
+    try {
+      const result = runCollector("valid-rq2", outDir, {
+        limit: 1,
+        envExtra: { STATS_EARLY_SKIP_UNCHANGED: "yes" },
+      });
+      assert.equal(result.status, 1, `${result.stdout}\n${result.stderr}`);
+      assert.match(result.stderr, /STATS_EARLY_SKIP_UNCHANGED must be 0 or 1/);
+      assert.equal(mockFetchCount(result), 0);
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  test("writes a run summary table to GITHUB_STEP_SUMMARY on success", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-summary-"));
+    try {
+      const summaryPath = join(outDir, "summary.md");
+      const result = runCollector("valid-rq2", outDir, {
+        limit: FILTERS_PER_INPUT_MAP_REGION,
+        envExtra: { GITHUB_STEP_SUMMARY: summaryPath },
+      });
+      assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+      const summary = await readFile(summaryPath, "utf8");
+      assert.match(summary, /### ヒーロー統計の収集結果/);
+      assert.match(summary, new RegExp(`\\| 結果 \\| 保存した \\(${TEST_DATE}\\.json / 10 スナップショット\\) \\|`));
+      assert.match(summary, /\| リクエスト数 \| 10 \|/);
+      assert.match(summary, /\| タイムアウト \| 0 \|/);
+      assert.match(summary, /\| 未更新の早期判定 \| 判定不可 \(前回スナップショットなし\) \|/);
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  test("writes a run summary even when the collection aborts", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-summary-abort-"));
+    try {
+      const summaryPath = join(outDir, "summary.md");
+      const result = runCollector("timeout", outDir, {
+        limit: 1,
+        fetchTimeoutMs: 10,
+        envExtra: { GITHUB_STEP_SUMMARY: summaryPath },
+      });
+      assert.equal(result.status, 1, `${result.stdout}\n${result.stderr}`);
+      const summary = await readFile(summaryPath, "utf8");
+      assert.match(summary, /\| 結果 \| 中断 \(保存なし\) \(all filters failed\) \|/);
+      assert.match(summary, /\| タイムアウト \| 3 \|/);
+      assert.match(summary, /\| 第1パスの失敗 → 第2パスで回復 \| 1 → 0 \|/);
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
 }

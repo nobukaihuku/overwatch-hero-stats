@@ -2,11 +2,17 @@ name: Fetch hero stats (daily)
 
 on:
   schedule:
-    - cron: "0 3 * * *"   # 毎日 03:00 UTC (= 12:00 JST)
+    # GitHub の schedule は混雑時に大きく遅れたり欠落したりする (2026-11〜12 実測: 7〜23時間遅れ、
+    # 12-02 は1回も起動しなかった)。混雑する毎時0分を避け、1日3回起動する。2回目以降は
+    # 「当日 (UTC) の収集が成功済み」なら最初のステップで終了する (Skip if ... のステップ)。
+    - cron: "23 3 * * *"    # 03:23 UTC (= 12:23 JST)
+    - cron: "23 11 * * *"   # 予備: 11:23 UTC (= 20:23 JST)
+    - cron: "23 19 * * *"   # 予備: 19:23 UTC (= 翌04:23 JST)
   workflow_dispatch: {}
 
 permissions:
   contents: write
+  actions: read   # 当日の成功済み実行の確認 (gh run list)
 
 concurrency:
   group: hero-stats
@@ -20,52 +26,111 @@ jobs:
       STATS_FETCH_DELAY_MS: "1000"   # 公式サイトへの礼儀: リクエスト開始間隔1秒 (1req/秒以下)
       STATS_PASS1_FETCH_TIMEOUT_MS: "6000"   # 第1パスは短く切り上げ、第2パスへ回す
       STATS_FETCH_TIMEOUT_MS: "15000"        # 第2パス (再試行) は従来どおり15秒待つ
+      STATS_EARLY_SKIP_UNCHANGED: "0"        # 未更新の早期判定: 0=記録のみ / 1=同一なら取得を打ち切る
       STATS_OUT_DIR: "hero-stats"    # このリポジトリでは hero-stats/ に出力
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
-        with:
-          node-version: "24.22.1"
+      # schedule の予備起動用。手動実行 (workflow_dispatch) は常に収集する。
+      # 成功済みの判定には、このステップでスキップした実行も含まれるが、それは先に成功した収集が
+      # あった場合だけなので問題ない。収集が失敗・中断した日は、次の予備起動で再び収集する。
+      - name: Skip if today's collection already succeeded
+        id: guard
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          today="$(date -u +%Y-%m-%d)"
+          if ! count="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow hero-stats.yml \
+                --status success --created ">=$today" --limit 50 \
+                --json databaseId --jq "[.[] | select(.databaseId != $GITHUB_RUN_ID)] | length")"; then
+            echo "::warning::当日の実行履歴を確認できないため、収集を続行します。"
+            count=0
+          fi
+          if [ "${count:-0}" -gt 0 ]; then
+            echo "当日 ($today UTC) の収集は成功済みのため、この実行はスキップします。"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "### 当日 ($today UTC) の収集は成功済みのため、スキップしました" >> "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Verify target ref is a branch
+        if: steps.guard.outputs.skip != 'true'
         run: |
           if [ "${GITHUB_REF_TYPE:-}" != "branch" ] || [ -z "${GITHUB_REF_NAME:-}" ]; then
             echo "::error::スナップショットの保存先はbranch refのみ対応しています。"
             exit 1
           fi
+      # 過去の JSON (約5MB × 100件超、全量取得に約90秒・件数に比例して増える) は取得しない。
+      # hero-stats/ 以外を展開し、比較に使う最新スナップショットだけを次のステップで追加する。
+      - uses: actions/checkout@v5
+        if: steps.guard.outputs.skip != 'true'
+        with:
+          filter: blob:none
+          sparse-checkout: |
+            /*
+            !/hero-stats/*
+          sparse-checkout-cone-mode: false
+      - name: Restore latest snapshot only
+        if: steps.guard.outputs.skip != 'true'
+        run: |
+          latest="$(git ls-tree --name-only HEAD -- hero-stats/ \
+            | grep -E '^hero-stats/[0-9]{4}-[0-9]{2}-[0-9]{2}\.json$' | sort | tail -n 1 || true)"
+          if [ -n "$latest" ]; then
+            git sparse-checkout add "/$latest"
+            echo "比較用に $latest だけを展開しました。"
+          else
+            echo "既存のスナップショットはありません。"
+          fi
+          ls -la hero-stats || true
+      - uses: actions/setup-node@v5
+        if: steps.guard.outputs.skip != 'true'
+        with:
+          node-version: "24.22.1"
       - name: Fetch hero stats
+        if: steps.guard.outputs.skip != 'true'
         run: npm run stats:fetch
       - name: Commit snapshot if changed
+        if: steps.guard.outputs.skip != 'true'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -- 'hero-stats/*.json'
+          # sparse-checkout 外の過去ファイルを巻き込まないよう、新規・変更のあったスナップショットだけを
+          # 明示的に追加する (--sparse は sparse-checkout の範囲外にある新規ファイルの追加に必要)。
+          changed=()
+          while IFS= read -r path; do
+            changed+=("$path")
+          done < <(git status --porcelain --untracked-files=all -- hero-stats \
+            | sed -E 's/^.. //' \
+            | grep -E '^hero-stats/[0-9]{4}-[0-9]{2}-[0-9]{2}\.json$' || true)
+          if [ "${#changed[@]}" -eq 0 ]; then
+            echo "差分なし — コミットをスキップ"
+            exit 0
+          fi
+          git add --sparse -- "${changed[@]}"
           if git diff --staged --quiet; then
             echo "差分なし — コミットをスキップ"
+            exit 0
+          fi
+          snapshot_file="$(git diff --staged --name-only -- hero-stats | sort | tail -n 1)"
+          if [ -n "$snapshot_file" ]; then
+            snapshot_date="$(basename "${snapshot_file%.json}")"
           else
-            snapshot_file="$(git diff --staged --name-only -- 'hero-stats/*.json' | tail -n 1)"
-            if [ -n "$snapshot_file" ]; then
-              snapshot_date="$(basename "${snapshot_file%.json}")"
-            else
-              snapshot_date="$(date -u +%Y-%m-%d)"
+            snapshot_date="$(date -u +%Y-%m-%d)"
+          fi
+          git commit -m "chore(stats): hero stats snapshot ${snapshot_date}"
+          # schedule は main、workflow_dispatch は選択された ref へ戻す。
+          # 収集中の同一ブランチへのpush競合は、rebaseを中断・復旧して最大3回リトライする。
+          branch="${GITHUB_REF_NAME:?GITHUB_REF_NAME is required}"
+          pushed=false
+          for i in 1 2 3; do
+            if git pull --rebase origin "$branch" && git push origin "HEAD:$branch"; then
+              pushed=true
+              break
             fi
-            git commit -m "chore(stats): hero stats snapshot ${snapshot_date}"
-            # schedule は main、workflow_dispatch は選択された ref へ戻す。
-            # 収集中の同一ブランチへのpush競合は、rebaseを中断・復旧して最大3回リトライする。
-            branch="${GITHUB_REF_NAME:?GITHUB_REF_NAME is required}"
-            pushed=false
-            for i in 1 2 3; do
-              if git pull --rebase origin "$branch" && git push origin "HEAD:$branch"; then
-                pushed=true
-                break
-              fi
-              git rebase --abort || true
-              echo "push 競合。rebase 後リトライ ($i/3)"
-              if [ "$i" -lt 3 ]; then
-                sleep 5
-              fi
-            done
-            if [ "$pushed" != true ]; then
-              echo "::error::スナップショットを ${branch} にpushできませんでした。"
-              exit 1
+            git rebase --abort || true
+            echo "push 競合。rebase 後リトライ ($i/3)"
+            if [ "$i" -lt 3 ]; then
+              sleep 5
             fi
+          done
+          if [ "$pushed" != true ]; then
+            echo "::error::スナップショットを ${branch} にpushできませんでした。"
+            exit 1
           fi
