@@ -5,7 +5,7 @@ Overwatch 公式 rates の勝率/ピック率/BAN率スナップショットを�
 
 - 出典: Blizzard 公式データ (overwatch.blizzard.com/rates) をもとに作成。数値のみ使用・公式画像/ロゴ転載不可。
 - 収集: `.github/workflows/hero-stats.yml`(日次 03:23 UTC、予備 11:23 / 19:23 UTC)。手動は Actions の Run workflow、またはローカルで `npm run stats:fetch`(このリポジトリでは既定で `hero-stats/` に出力。`STATS_OUT_DIR` で変更可)。テストは `npm test`。
-- 出力: `hero-stats/YYYY-MM-DD.json`。
+- 出力: `hero-stats/YYYY-MM-DD.json`（2026-12-11 以降は Git 差分圧縮が効くテキストのまま約 70% 軽量化した v2 形式 `schemaVersion: 2` で保存。過去 v1 ファイルは書き換えずに両対応）および WEB サイト向けの軽量集約ファイル `projections/web-summary.json`（正準軸 Asia/PC/rq=2 の全マップ時系列＋最新日の個別マップ別データ。全期間再構築は `npm run stats:build-web-summary`）。
 - 重複排除(2026-07-12): 直近スナップショットとデータ同一の日 (capturedAt のみ差分) は保存・コミットされない。日付の欠落は「データ未変化」または「収集失敗」(Actions ログで区別)。
   - 修正(2026-12-06): 第2パスで回復したフィルタが `snapshots` の末尾に追加されていたため、同一データでも並び順が変わって重複排除が効かない日があった(10-16, 10-18, 10-31, 11-08, 11-22 は前日と同一データ)。現在は `snapshots`/`failedFilters` を常にフィルタ定義順で保存し、比較は並び順・キー順・手動記入の `patch`・`snapshot.url`(公式競技rqの1/2切り替えで変わるだけ)を無視して行う。
   - 運用堅牢化(2026-12-06): 収集途中(第1/第2パス)での公式競技 `rq` 1⇔2 切替への追従、60回連続タイムアウト時の早期中断、HTTP 429/503 の `Retry-After` 待機、低サンプル全 `null` バケットでの縮退誤検知回避、アトミック保存、Actions のブランチ事前検証・`timeout-minutes: 180` 化・コミット日付の保存ファイル準拠化を追加。

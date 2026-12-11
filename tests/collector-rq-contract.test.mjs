@@ -5,6 +5,11 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { expandSnapshotPayload } from "../hero-stats-format.mjs";
+
+async function readExpandedJson(filePath) {
+  return expandSnapshotPayload(JSON.parse(await readFile(filePath, "utf8")));
+}
 
 const THIS_FILE = fileURLToPath(import.meta.url);
 const REPO_ROOT = resolve(dirname(THIS_FILE), "..");
@@ -284,7 +289,7 @@ if (MOCK_MODE) {
       assert.match(result.stdout, new RegExp(`公式競技モードを rq=${expectedRq} で確定`));
       assert.equal((result.stdout.match(/\[mock-fetch\]/g) ?? []).length, expectedRequestCount);
 
-      const payload = JSON.parse(await readFile(join(outDir, `${TEST_DATE}.json`), "utf8"));
+      const payload = await readExpandedJson(join(outDir, `${TEST_DATE}.json`));
       assert.equal(payload.filterPlan.totalFilterCount, TOTAL_FILTER_COUNT);
       // Watchpoint: Grímsvötn は公式 value "grimsvotn" (接頭辞なし) で収集する。
       assert.ok(payload.filterPlan.maps.includes("grimsvotn"));
@@ -354,7 +359,7 @@ if (MOCK_MODE) {
       assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
       assert.match(result.stdout, /再試行成功/);
       assert.equal((result.stdout.match(/\[mock-fetch\]/g) ?? []).length, limit + 1);
-      const payload = JSON.parse(await readFile(join(outDir, `${TEST_DATE}.json`), "utf8"));
+      const payload = await readExpandedJson(join(outDir, `${TEST_DATE}.json`));
       assert.equal(payload.filterPlan.capturedFilterCount, limit);
       assert.equal(payload.filterPlan.failedFilterCount, 0);
       assert.equal(payload.collectionQuality.status, "complete");
@@ -370,7 +375,7 @@ if (MOCK_MODE) {
       const result = runCollector("missing-selected-persistent", outDir, { limit });
       assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
       assert.equal((result.stdout.match(/\[mock-fetch\]/g) ?? []).length, limit + 2);
-      const payload = JSON.parse(await readFile(join(outDir, `${TEST_DATE}.json`), "utf8"));
+      const payload = await readExpandedJson(join(outDir, `${TEST_DATE}.json`));
       assert.equal(payload.filterPlan.capturedFilterCount, limit - 1);
       assert.equal(payload.filterPlan.failedFilterCount, 1);
       assert.equal(payload.collectionQuality.status, "partial");
@@ -386,7 +391,7 @@ if (MOCK_MODE) {
     try {
       const result = runCollector("missing-metrics", outDir, { limit: 18 });
       assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
-      const payload = JSON.parse(await readFile(join(outDir, `${TEST_DATE}.json`), "utf8"));
+      const payload = await readExpandedJson(join(outDir, `${TEST_DATE}.json`));
       const affected = payload.snapshots.find((snapshot) => snapshot.filters.tier === "Grandmaster");
       assert.equal(affected.heroes.ana.win, null);
       assert.equal(affected.heroes.ana.pick, null);
@@ -403,7 +408,7 @@ if (MOCK_MODE) {
     try {
       const result = runCollector("metric-normalization", outDir, { limit: 30 });
       assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
-      const payload = JSON.parse(await readFile(join(outDir, `${TEST_DATE}.json`), "utf8"));
+      const payload = await readExpandedJson(join(outDir, `${TEST_DATE}.json`));
       const affected = payload.snapshots.find((snapshot) =>
         snapshot.filters.region === "Asia" && snapshot.filters.tier === "Grandmaster");
       assert.equal(affected.heroCount, METRIC_CASES.length + 2);
@@ -431,7 +436,7 @@ if (MOCK_MODE) {
         assert.equal((result.stdout.match(/\[mock-fetch\]/g) ?? []).length, limit + 2);
         if (!mode.startsWith("probe-")) assert.match(result.stdout, /再試行成功/);
         assert.doesNotMatch(result.stdout, /rq=1/);
-        const payload = JSON.parse(await readFile(join(outDir, `${TEST_DATE}.json`), "utf8"));
+        const payload = await readExpandedJson(join(outDir, `${TEST_DATE}.json`));
         assert.equal(payload.filterPlan.capturedFilterCount, limit);
         assert.equal(payload.collectionQuality.status, "complete");
         assert.equal(payload.collectionQuality.failedFilters.length, 0);
@@ -457,7 +462,7 @@ if (MOCK_MODE) {
         assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
         assert.equal((result.stdout.match(/\[mock-fetch\]/g) ?? []).length, limit + extraRequests);
         if (!mode.includes("rq1")) assert.doesNotMatch(result.stdout, /rq=1/);
-        const payload = JSON.parse(await readFile(join(outDir, `${TEST_DATE}.json`), "utf8"));
+        const payload = await readExpandedJson(join(outDir, `${TEST_DATE}.json`));
         assert.equal(payload.filterPlan.capturedFilterCount, limit - 1);
         assert.equal(payload.collectionQuality.status, "partial");
         assert.equal(payload.collectionQuality.failedFilters.length, 1);
@@ -483,7 +488,7 @@ if (MOCK_MODE) {
       assert.match(result.stdout, /再試行成功/);
       // 再試行は失敗した1条件だけ: 初回 limit 件 + 再試行 1 件
       assert.equal((result.stdout.match(/\[mock-fetch\]/g) ?? []).length, limit + 1);
-      const payload = JSON.parse(await readFile(join(outDir, `${TEST_DATE}.json`), "utf8"));
+      const payload = await readExpandedJson(join(outDir, `${TEST_DATE}.json`));
       assert.equal(payload.filterPlan.capturedFilterCount, limit);
       assert.equal(payload.filterPlan.failedFilterCount, 0);
       assert.equal(payload.collectionQuality.status, "complete");
@@ -516,7 +521,7 @@ if (MOCK_MODE) {
       assert.match(result.stderr, /再試行後も取得失敗/);
       // 初回1回 + 第2パスで最大2回 = 3回 (missing-selected と同じ)
       assert.equal((result.stdout.match(/\[mock-fetch\]/g) ?? []).length, limit + 2);
-      const payload = JSON.parse(await readFile(join(outDir, `${TEST_DATE}.json`), "utf8"));
+      const payload = await readExpandedJson(join(outDir, `${TEST_DATE}.json`));
       assert.equal(payload.filterPlan.capturedFilterCount, limit - 1);
       assert.equal(payload.filterPlan.failedFilterCount, 1);
       assert.equal(payload.collectionQuality.status, "partial");
@@ -559,7 +564,7 @@ if (MOCK_MODE) {
     try {
       const result = runCollector("missing-hero", outDir, { limit: 18 });
       assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
-      const payload = JSON.parse(await readFile(join(outDir, `${TEST_DATE}.json`), "utf8"));
+      const payload = await readExpandedJson(join(outDir, `${TEST_DATE}.json`));
       assert.ok(payload.collectionQuality.heroUniverse.includes("mercy"));
       assert.ok(
         payload.collectionQuality.incompleteSnapshots.some((issue) => issue.missingHeroes.includes("mercy"))
@@ -607,7 +612,7 @@ if (MOCK_MODE) {
       const result = runCollector("missing-map", outDir, { limit });
       assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
       assert.match(result.stderr, /品質基準未満の 1 マップを全体隔離/);
-      const payload = JSON.parse(await readFile(join(outDir, `${TEST_DATE}.json`), "utf8"));
+      const payload = await readExpandedJson(join(outDir, `${TEST_DATE}.json`));
       assert.equal(payload.filterPlan.capturedFilterCount, limit - FILTERS_PER_INPUT_MAP);
       assert.equal(payload.filterPlan.failedFilterCount, FILTERS_PER_INPUT_MAP);
       assert.equal(payload.filterPlan.quarantinedMapCount, 1);
@@ -627,7 +632,7 @@ if (MOCK_MODE) {
       assert.doesNotMatch(result.stdout, /rq=null/);
       assert.match(result.stdout, /再試行成功/);
       assert.equal((result.stdout.match(/\[mock-fetch\]/g) ?? []).length, 5);
-      const payload = JSON.parse(await readFile(join(outDir, `${TEST_DATE}.json`), "utf8"));
+      const payload = await readExpandedJson(join(outDir, `${TEST_DATE}.json`));
       assert.equal(payload.filterPlan.capturedFilterCount, 2);
       assert.equal(payload.filterPlan.failedFilterCount, 0);
       const ranked = payload.snapshots.find((snapshot) => snapshot.filters.rq === "2");
@@ -660,7 +665,7 @@ if (MOCK_MODE) {
       assert.equal(first.status, 0, `${first.stdout}\n${first.stderr}`);
       const todayPath = join(outDir, `${TEST_DATE}.json`);
       const previousPath = join(outDir, "2098-12-31.json");
-      const payload = JSON.parse(await readFile(todayPath, "utf8"));
+      const payload = await readExpandedJson(todayPath);
       await rm(todayPath);
 
       // 過去ファイルの形: 第2パス回復分が末尾に並び、公式競技 rq=1 の日の url を持つ。
@@ -704,14 +709,14 @@ if (MOCK_MODE) {
       const recovered = runCollector("probe-missing-selected-first-pass", outDir, { limit });
       assert.equal(recovered.status, 0, `${recovered.stdout}\n${recovered.stderr}`);
       assert.match(recovered.stdout, /再試行成功/);
-      const recoveredPayload = JSON.parse(await readFile(join(outDir, `${TEST_DATE}.json`), "utf8"));
+      const recoveredPayload = await readExpandedJson(join(outDir, `${TEST_DATE}.json`));
       assert.equal(recoveredPayload.filterPlan.capturedFilterCount, limit);
       assert.equal(recoveredPayload.collectionQuality.status, "complete");
       await rm(join(outDir, `${TEST_DATE}.json`));
 
       const persistent = runCollector("probe-missing-selected-persistent", outDir, { limit });
       assert.equal(persistent.status, 0, `${persistent.stdout}\n${persistent.stderr}`);
-      const persistentPayload = JSON.parse(await readFile(join(outDir, `${TEST_DATE}.json`), "utf8"));
+      const persistentPayload = await readExpandedJson(join(outDir, `${TEST_DATE}.json`));
       assert.equal(persistentPayload.filterPlan.capturedFilterCount, limit - 1);
       assert.equal(persistentPayload.collectionQuality.failedFilters.length, 1);
       assert.equal(persistentPayload.collectionQuality.failedFilters[0].code, "missing-selected");
@@ -729,7 +734,7 @@ if (MOCK_MODE) {
       assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
       assert.doesNotMatch(result.stdout, /rq=1/);
       assert.match(result.stdout, /再試行成功/);
-      const payload = JSON.parse(await readFile(join(outDir, `${TEST_DATE}.json`), "utf8"));
+      const payload = await readExpandedJson(join(outDir, `${TEST_DATE}.json`));
       assert.equal(payload.filterPlan.capturedFilterCount, limit);
       assert.equal(payload.collectionQuality.status, "complete");
     } finally {
@@ -743,7 +748,7 @@ if (MOCK_MODE) {
       const limit = 30;
       const result = runCollector("mismatch-then-transport", outDir, { limit });
       assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
-      const payload = JSON.parse(await readFile(join(outDir, `${TEST_DATE}.json`), "utf8"));
+      const payload = await readExpandedJson(join(outDir, `${TEST_DATE}.json`));
       assert.equal(payload.collectionQuality.failedFilters.length, 1);
       assert.equal(payload.collectionQuality.failedFilters[0].code, "request");
       assert.match(payload.collectionQuality.failedFilters[0].message, /HTTP 502/);
@@ -770,13 +775,13 @@ if (MOCK_MODE) {
     try {
       const arraySelected = runCollector("array-selected-persistent", outDir, { limit: 30 });
       assert.equal(arraySelected.status, 0, `${arraySelected.stdout}\n${arraySelected.stderr}`);
-      const arrayPayload = JSON.parse(await readFile(join(outDir, `${TEST_DATE}.json`), "utf8"));
+      const arrayPayload = await readExpandedJson(join(outDir, `${TEST_DATE}.json`));
       assert.equal(arrayPayload.collectionQuality.failedFilters[0].code, "missing-selected");
       await rm(join(outDir, `${TEST_DATE}.json`));
 
       const blankRowId = runCollector("blank-row-id-persistent", outDir, { limit: 30 });
       assert.equal(blankRowId.status, 0, `${blankRowId.stdout}\n${blankRowId.stderr}`);
-      const blankPayload = JSON.parse(await readFile(join(outDir, `${TEST_DATE}.json`), "utf8"));
+      const blankPayload = await readExpandedJson(join(outDir, `${TEST_DATE}.json`));
       assert.equal(blankPayload.collectionQuality.failedFilters[0].code, "missing-row-id");
     } finally {
       await rm(outDir, { recursive: true, force: true });
@@ -790,7 +795,7 @@ if (MOCK_MODE) {
       assert.equal(first.status, 0, `${first.stdout}\n${first.stderr}`);
       const todayPath = join(outDir, `${TEST_DATE}.json`);
       const previousPath = join(outDir, "2098-12-31.json");
-      const payload = JSON.parse(await readFile(todayPath, "utf8"));
+      const payload = await readExpandedJson(todayPath);
       await rm(todayPath);
 
       payload.patch = "Season 15 Midseason";
@@ -855,7 +860,7 @@ if (MOCK_MODE) {
 
       const lastWins = runCollector("valid-rq2", outDir, { limit: 1, extraArgs: ["--limit=2"] });
       assert.equal(lastWins.status, 0, `${lastWins.stdout}\n${lastWins.stderr}`);
-      const payload = JSON.parse(await readFile(join(outDir, `${TEST_DATE}.json`), "utf8"));
+      const payload = await readExpandedJson(join(outDir, `${TEST_DATE}.json`));
       assert.equal(payload.filterPlan.capturedFilterCount, 2);
     } finally {
       await rm(outDir, { recursive: true, force: true });
@@ -896,7 +901,7 @@ if (MOCK_MODE) {
       const result = runCollector("probe-blank-selected-persistent", outDir, { limit: 30 });
       assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
       assert.doesNotMatch(result.stdout, /rq=1/);
-      const payload = JSON.parse(await readFile(join(outDir, `${TEST_DATE}.json`), "utf8"));
+      const payload = await readExpandedJson(join(outDir, `${TEST_DATE}.json`));
       assert.equal(payload.collectionQuality.failedFilters.length, 1);
       assert.equal(payload.collectionQuality.failedFilters[0].code, "missing-selected");
       assert.equal(payload.collectionQuality.failedFilters[0].attempts, 5);
@@ -940,7 +945,7 @@ if (MOCK_MODE) {
     try {
       const result = runCollector("array-axis-selected-persistent", outDir, { limit: 30 });
       assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
-      const payload = JSON.parse(await readFile(join(outDir, `${TEST_DATE}.json`), "utf8"));
+      const payload = await readExpandedJson(join(outDir, `${TEST_DATE}.json`));
       assert.equal(payload.collectionQuality.failedFilters.length, 1);
       assert.equal(payload.collectionQuality.failedFilters[0].code, "missing-selected");
     } finally {
@@ -984,7 +989,7 @@ if (MOCK_MODE) {
     try {
       const result = runCollector("http-502-stalled-cancel", outDir, { limit: 30, fetchTimeoutMs: 50 });
       assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
-      const payload = JSON.parse(await readFile(join(outDir, `${TEST_DATE}.json`), "utf8"));
+      const payload = await readExpandedJson(join(outDir, `${TEST_DATE}.json`));
       assert.equal(payload.collectionQuality.failedFilters.length, 1);
       assert.equal(payload.collectionQuality.failedFilters[0].code, "request");
       assert.match(payload.collectionQuality.failedFilters[0].message, /HTTP 502/);
@@ -1002,7 +1007,7 @@ if (MOCK_MODE) {
       try {
         const result = runCollector(mode, outDir, { limit: 30 });
         assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
-        const payload = JSON.parse(await readFile(join(outDir, `${TEST_DATE}.json`), "utf8"));
+        const payload = await readExpandedJson(join(outDir, `${TEST_DATE}.json`));
         assert.equal(payload.collectionQuality.failedFilters.length, 1);
         assert.equal(payload.collectionQuality.failedFilters[0].code, "request");
         assert.equal(payload.collectionQuality.failedFilters[0].attempts, 3);
@@ -1067,7 +1072,7 @@ if (MOCK_MODE) {
       assert.match(result.stdout, /公式競技モードを rq=2 で確定/);
       assert.match(result.stdout, /公式競技モードの途中切替を検知: rq=2 → rq=1/);
       assert.match(result.stdout, /再試行: 2 フィルタ/);
-      const payload = JSON.parse(await readFile(join(outDir, `${TEST_DATE}.json`), "utf8"));
+      const payload = await readExpandedJson(join(outDir, `${TEST_DATE}.json`));
       assert.equal(payload.filterPlan.capturedFilterCount, limit);
       assert.equal(payload.filterPlan.failedFilterCount, 0);
       assert.equal(payload.collectionQuality.status, "complete");
@@ -1113,7 +1118,7 @@ if (MOCK_MODE) {
       const result = runCollector("mid-run-rq-flip-with-tier-reset", outDir, { limit });
       assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
       assert.match(result.stdout, /公式競技モードの途中切替を検知: rq=2 → rq=1/);
-      const payload = JSON.parse(await readFile(join(outDir, `${TEST_DATE}.json`), "utf8"));
+      const payload = await readExpandedJson(join(outDir, `${TEST_DATE}.json`));
       assert.equal(payload.filterPlan.capturedFilterCount, limit);
       assert.equal(payload.collectionQuality.status, "complete");
     } finally {
@@ -1128,7 +1133,7 @@ if (MOCK_MODE) {
       const result = runCollector("pass2-rq-flip", outDir, { limit });
       assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
       assert.match(result.stdout, /公式競技モードの途中切替を検知: rq=2 → rq=1/);
-      const payload = JSON.parse(await readFile(join(outDir, `${TEST_DATE}.json`), "utf8"));
+      const payload = await readExpandedJson(join(outDir, `${TEST_DATE}.json`));
       // 切替を検知した3件目以降だけでなく、切替直前の2件も新 rq で救済され全件回復する。
       assert.equal(payload.filterPlan.capturedFilterCount, limit);
       assert.equal(payload.filterPlan.failedFilterCount, 0);
@@ -1170,7 +1175,7 @@ if (MOCK_MODE) {
     try {
       const result = runCollector("fetch-failed-with-cause", outDir, { limit: 30 });
       assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
-      const payload = JSON.parse(await readFile(join(outDir, `${TEST_DATE}.json`), "utf8"));
+      const payload = await readExpandedJson(join(outDir, `${TEST_DATE}.json`));
       assert.equal(payload.collectionQuality.failedFilters.length, 1);
       assert.equal(payload.collectionQuality.failedFilters[0].code, "request");
       assert.match(payload.collectionQuality.failedFilters[0].message, /fetch failed \(ECONNRESET\)/);
@@ -1185,7 +1190,7 @@ if (MOCK_MODE) {
       const limit = 60;
       const result = runCollector("all-null-low-sample-region", outDir, { limit });
       assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
-      const payload = JSON.parse(await readFile(join(outDir, `${TEST_DATE}.json`), "utf8"));
+      const payload = await readExpandedJson(join(outDir, `${TEST_DATE}.json`));
       assert.equal(payload.filterPlan.capturedFilterCount, limit);
       assert.equal(payload.collectionQuality.status, "partial");
       assert.equal(payload.collectionQuality.incompleteSnapshotCount, 10);
@@ -1208,7 +1213,7 @@ if (MOCK_MODE) {
       assert.doesNotMatch(result.stderr, /3000ms を超えました/);
       assert.match(result.stdout, /Bronze: 再試行成功/);
       assert.equal((result.stdout.match(/\[mock-fetch\]/g) ?? []).length, FILTERS_PER_INPUT_MAP_REGION + 1);
-      const payload = JSON.parse(await readFile(join(outDir, `${TEST_DATE}.json`), "utf8"));
+      const payload = await readExpandedJson(join(outDir, `${TEST_DATE}.json`));
       assert.equal(payload.filterPlan.capturedFilterCount, FILTERS_PER_INPUT_MAP_REGION);
       assert.equal(payload.filterPlan.failedFilterCount, 0);
       assert.equal(payload.collectionQuality.status, "complete");
@@ -1347,7 +1352,7 @@ if (MOCK_MODE) {
       assert.match(result.stdout, /未更新の早期判定: 変化あり \(all-maps 3\/30 条件/);
       assert.equal(mockFetchCount(result), EARLY_LIMIT);
       assert.match(result.stdout, /早期判定の検証: 早期=変化あり \/ 最終=変化あり → 一致/);
-      const payload = JSON.parse(await readFile(join(outDir, `${TEST_DATE}.json`), "utf8"));
+      const payload = await readExpandedJson(join(outDir, `${TEST_DATE}.json`));
       assert.equal(payload.filterPlan.capturedFilterCount, EARLY_LIMIT);
       // 保存順は取得順 (all-maps 優先) ではなく FILTERS の定義順を維持する。
       assert.deepEqual(
@@ -1364,7 +1369,7 @@ if (MOCK_MODE) {
     try {
       await seedPreviousSnapshot(outDir);
       const previousPath = join(outDir, "2098-12-31.json");
-      const previous = JSON.parse(await readFile(previousPath, "utf8"));
+      const previous = await readExpandedJson(previousPath);
       previous.filterPlan.failedFilterCount = 1;
       await writeFile(previousPath, JSON.stringify(previous));
       const result = runCollector("valid-rq2", outDir, {

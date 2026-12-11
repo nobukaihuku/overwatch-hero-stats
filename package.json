@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "stats:fetch": "node fetch-hero-stats.mjs",
+    "stats:build-web-summary": "node build-web-summary.mjs",
     "test": "node --test tests/*.test.mjs"
   }
 }

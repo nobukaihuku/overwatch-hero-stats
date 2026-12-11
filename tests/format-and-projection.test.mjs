@@ -1,0 +1,177 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import test from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import {
+  buildWebSummaryFromExtracted,
+  encodeSnapshotPayloadV2,
+  expandSnapshotPayload,
+  extractWebDayFromPayload,
+  mergeSnapshotIntoWebSummary,
+} from "../hero-stats-format.mjs";
+
+const THIS_FILE = fileURLToPath(import.meta.url);
+const REPO_ROOT = resolve(dirname(THIS_FILE), "..");
+const COLLECTOR = resolve(REPO_ROOT, "fetch-hero-stats.mjs");
+const CONTRACT_MOCK = resolve(REPO_ROOT, "tests/collector-rq-contract.test.mjs");
+
+test("v2 compact codec performs lossless round-trip including mid-run rq overrides and missing heroes", () => {
+  const v1 = {
+    capturedAt: "2026-12-11T03:00:00.000Z",
+    source: "https://overwatch.blizzard.com/ja-jp/rates/",
+    note: "test note",
+    patch: null,
+    filterPlan: {
+      inputs: ["PC"],
+      maps: ["all-maps", "kings-row"],
+      regions: ["Asia"],
+      role: "All",
+      modeTiers: [
+        { rq: "0", tiers: ["All"] },
+        { rq: "2", tiers: ["All", "Grandmaster"] },
+      ],
+      totalFilterCount: 6,
+      capturedFilterCount: 3,
+      failedFilterCount: 0,
+      quarantinedMapCount: 0,
+    },
+    collectionQuality: { status: "complete" },
+    snapshots: [
+      {
+        filters: { input: "PC", map: "all-maps", region: "Asia", role: "All", rq: "0", tier: "All" },
+        url: "https://overwatch.blizzard.com/ja-jp/rates/data/?input=PC&map=all-maps&region=Asia&role=All&rq=0&tier=All",
+        heroCount: 2,
+        heroes: {
+          ana: { win: 48.2, pick: 11.4, ban: 0 },
+          dva: { win: 51.0, pick: 8.5, ban: null },
+        },
+      },
+      {
+        filters: { input: "PC", map: "all-maps", region: "Asia", role: "All", rq: "2", tier: "All" },
+        url: "https://overwatch.blizzard.com/ja-jp/rates/data/?input=PC&map=all-maps&region=Asia&role=All&rq=2&tier=All",
+        heroCount: 2,
+        heroes: {
+          ana: { win: 50.1, pick: 12.3, ban: 1.5 },
+          dva: { win: 52.4, pick: 9.1, ban: 3.2 },
+        },
+      },
+      {
+        filters: { input: "PC", map: "kings-row", region: "Asia", role: "All", rq: "2", tier: "All" },
+        url: "https://overwatch.blizzard.com/ja-jp/rates/data/?input=PC&map=kings-row&region=Asia&role=All&rq=1&tier=All",
+        heroCount: 1,
+        heroes: {
+          ana: { win: 53.0, pick: 14.0, ban: 2.0 },
+        },
+      },
+    ],
+  };
+
+  const v2 = encodeSnapshotPayloadV2(v1);
+  assert.equal(v2.schemaVersion, 2);
+  assert.deepEqual(v2.heroSlugs, ["ana", "dva"]);
+  assert.equal(v2.snapshots[2][6], "1"); // mid-run official rq override preserved
+  assert.equal(v2.snapshots[2][5][1], null); // missing hero preserved as null
+
+  const expanded = expandSnapshotPayload(v2);
+  assert.deepEqual(expanded, v1);
+});
+
+test("incremental mergeSnapshotIntoWebSummary matches full rebuild and handles degenerate days", () => {
+  const mkDay = (date, anaWin, kingsRowWin, { degenerate = false } = {}) => ({
+    capturedAt: `${date}T03:00:00.000Z`,
+    snapshots: [
+      {
+        filters: { input: "PC", map: "all-maps", region: "Asia", role: "All", rq: "2", tier: "All" },
+        heroes: {
+          ana: { win: anaWin, pick: 12, ban: degenerate ? 0 : 1.5 },
+          reinhardt: { win: 52, pick: 8, ban: degenerate ? 0 : 2.1 },
+        },
+      },
+      {
+        filters: { input: "PC", map: "kings-row", region: "Asia", role: "All", rq: "2", tier: "All" },
+        heroes: {
+          ana: { win: kingsRowWin, pick: 15, ban: degenerate ? 0 : 2.0 },
+        },
+      },
+    ],
+  });
+
+  const d1 = mkDay("2026-12-01", 50.1, 53.2);
+  const d2Degenerate = mkDay("2026-12-02", 49.0, 49.0, { degenerate: true });
+  const d3 = encodeSnapshotPayloadV2(mkDay("2026-12-03", 51.4, 55.6));
+
+  const fixedNow = { generatedAt: "2026-12-03T04:00:00.000Z" };
+  let incremental = mergeSnapshotIntoWebSummary(null, "2026-12-01", d1, fixedNow);
+  incremental = mergeSnapshotIntoWebSummary(incremental, "2026-12-02", d2Degenerate, fixedNow);
+  incremental = mergeSnapshotIntoWebSummary(incremental, "2026-12-03", d3, fixedNow);
+
+  const rebuilt = buildWebSummaryFromExtracted(
+    [
+      extractWebDayFromPayload("2026-12-01", d1),
+      extractWebDayFromPayload("2026-12-02", d2Degenerate),
+      extractWebDayFromPayload("2026-12-03", d3),
+    ],
+    fixedNow
+  );
+
+  assert.deepEqual(incremental, rebuilt);
+  assert.deepEqual(incremental.degradedDates, ["2026-12-02"]);
+  assert.deepEqual(incremental.days.map((d) => d.date), ["2026-12-01", "2026-12-03"]);
+  assert.equal(incremental.latestMaps.date, "2026-12-03");
+  assert.equal(incremental.latestMaps.maps["kings-row"][0][0], 55.6);
+});
+
+test("collector writes v2 snapshot and updates web-summary.json incrementally", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "overwatch-stats-v2-summary-"));
+  const outDir = join(dir, "hero-stats");
+  const summaryPath = join(dir, "projections", "web-summary.json");
+  try {
+    const result = spawnSync(
+      process.execPath,
+      ["--import", pathToFileURL(CONTRACT_MOCK).href, COLLECTOR, "--limit=20", "--delay-ms=0"],
+      {
+        cwd: REPO_ROOT,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          COLLECTOR_RQ_MOCK_MODE: "valid-rq2",
+          STATS_DATE_OVERRIDE: "2099-01-01",
+          STATS_OUT_DIR: outDir,
+          STATS_WEB_SUMMARY_PATH: summaryPath,
+        },
+        timeout: 6000,
+      }
+    );
+    assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+
+    const rawSaved = JSON.parse(await readFile(join(outDir, "2099-01-01.json"), "utf8"));
+    assert.equal(rawSaved.schemaVersion, 2);
+    assert.ok(Array.isArray(rawSaved.heroSlugs));
+    assert.ok(Array.isArray(rawSaved.snapshots[0]));
+
+    const summary = JSON.parse(await readFile(summaryPath, "utf8"));
+    assert.equal(summary.schemaVersion, 1);
+    assert.deepEqual(summary.days.map((d) => d.date), ["2099-01-01"]);
+    assert.ok(summary.heroSlugs.includes("ana"));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("real 2026-12-11 snapshot encodes to v2 with >65% size reduction and exact round-trip", async () => {
+  const realPath = resolve(REPO_ROOT, "hero-stats/2026-12-11.json");
+  const rawText = await readFile(realPath, "utf8");
+  const v1 = JSON.parse(rawText);
+  const v2 = encodeSnapshotPayloadV2(v1);
+  const v2Text = JSON.stringify(v2);
+
+  assert.ok(v2Text.length < rawText.length * 0.35, `Expected >65% reduction, got ${v2Text.length} vs ${rawText.length}`);
+  const expanded = expandSnapshotPayload(v2);
+  assert.equal(expanded.snapshots.length, v1.snapshots.length);
+  assert.deepEqual(expanded.snapshots[0].filters, v1.snapshots[0].filters);
+  assert.deepEqual(expanded.snapshots[0].heroes, v1.snapshots[0].heroes);
+  assert.deepEqual(expanded.snapshots.at(-1).heroes, v1.snapshots.at(-1).heroes);
+});

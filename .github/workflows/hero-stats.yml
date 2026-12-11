@@ -104,6 +104,9 @@ jobs:
             exit 0
           fi
           git add --sparse -- "${changed[@]}"
+          if [ -f "projections/web-summary.json" ]; then
+            git add -- projections/web-summary.json
+          fi
           if git diff --staged --quiet; then
             echo "差分なし — コミットをスキップ"
             exit 0

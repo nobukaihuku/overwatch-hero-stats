@@ -44,9 +44,14 @@
 //       npm run stats:fetch -- --dry --limit=5 --delay-ms=0  (短い検証用)
 //       npm run stats:fetch -- --pretty  (読みやすい整形JSONで保存)
 
-import { writeFileSync, mkdirSync, readFileSync, readdirSync, statSync, renameSync, rmSync, appendFileSync } from "node:fs";
+import { writeFileSync, mkdirSync, readFileSync, readdirSync, statSync, renameSync, rmSync, appendFileSync, existsSync } from "node:fs";
 import { resolve, dirname, basename } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  encodeSnapshotPayloadV2,
+  expandSnapshotPayload,
+  mergeSnapshotIntoWebSummary,
+} from "./hero-stats-format.mjs";
 
 function isDirectory(path) {
   try {
@@ -69,6 +74,12 @@ const OUT_DIR = CONFIGURED_OUT_DIR
   : isDirectory(COLOCATED_OUT_DIR)
     ? COLOCATED_OUT_DIR
     : resolve(ROOT, "src/data/hero-stats");
+const CONFIGURED_WEB_SUMMARY_PATH = process.env.STATS_WEB_SUMMARY_PATH?.trim();
+const WEB_SUMMARY_PATH = CONFIGURED_WEB_SUMMARY_PATH
+  ? resolve(CONFIGURED_WEB_SUMMARY_PATH)
+  : OUT_DIR === COLOCATED_OUT_DIR
+    ? resolve(__dirname, "projections/web-summary.json")
+    : null;
 
 const BASE = "https://overwatch.blizzard.com/ja-jp/rates/";
 const DATA_ENDPOINT = "https://overwatch.blizzard.com/ja-jp/rates/data/";
@@ -745,7 +756,7 @@ function readJsonFile(path) {
       console.warn(`⚠ 直前スナップショット ${basename(path)} の形式が不正なため比較をスキップします。`);
       return null;
     }
-    return parsed;
+    return expandSnapshotPayload(parsed);
   } catch (err) {
     console.warn(`⚠ 直前スナップショット ${basename(path)} を読み込めないため比較をスキップします: ${err.message}`);
     return null;
@@ -1660,16 +1671,42 @@ async function main() {
   mkdirSync(OUT_DIR, { recursive: true });
   const outPath = resolve(OUT_DIR, `${date}.json`);
   const tmpPath = resolve(OUT_DIR, `.${date}.json.tmp-${process.pid}-${Date.now()}`);
+  const encodedPayload = encodeSnapshotPayloadV2(payload);
   try {
-    writeFileSync(tmpPath, JSON.stringify(payload, null, pretty ? 2 : 0) + "\n", "utf8");
+    writeFileSync(tmpPath, JSON.stringify(encodedPayload, null, pretty ? 2 : 0) + "\n", "utf8");
     renameSync(tmpPath, outPath);
   } catch (err) {
     rmSync(tmpPath, { force: true });
     throw err;
   }
+
+  // WEB サイト用の軽量集約ファイル (projections/web-summary.json) も差分更新する。
+  // sparse-checkout 配下に置かれるため、過去 JSON 全件を展開せずに最新日だけ追記・更新できる。
+  if (WEB_SUMMARY_PATH) {
+    let existingSummary = null;
+    if (existsSync(WEB_SUMMARY_PATH)) {
+      try {
+        existingSummary = JSON.parse(readFileSync(WEB_SUMMARY_PATH, "utf8"));
+      } catch (err) {
+        console.warn(`⚠ 既存の ${basename(WEB_SUMMARY_PATH)} を読めなかったため新規再生成します: ${err.message}`);
+      }
+    }
+    const nextSummary = mergeSnapshotIntoWebSummary(existingSummary, date, payload);
+    mkdirSync(dirname(WEB_SUMMARY_PATH), { recursive: true });
+    const summaryTmp = `${WEB_SUMMARY_PATH}.tmp-${process.pid}-${Date.now()}`;
+    try {
+      writeFileSync(summaryTmp, `${JSON.stringify(nextSummary)}\n`, "utf8");
+      renameSync(summaryTmp, WEB_SUMMARY_PATH);
+      console.log(`更新: ${WEB_SUMMARY_PATH} (${nextSummary.days.length} 日分)`);
+    } catch (err) {
+      rmSync(summaryTmp, { force: true });
+      throw err;
+    }
+  }
+
   runStats.outcome = "saved";
   runStats.savedFile = basename(outPath);
-  console.log(`\n保存: ${outPath} (${snapshots.length} スナップショット)`);
+  console.log(`\n保存: ${outPath} (${snapshots.length} スナップショット・v2形式)`);
 }
 
 main()
