@@ -64,6 +64,25 @@ if (MOCK_MODE) {
     if (MOCK_MODE === "slow-bronze" && url.searchParams.get("tier") === "Bronze") {
       await respondAfter(300);
     }
+    // 公式側で特定の低サンプル条件だけ永続的に応答しない状態 (2026-12-11〜の 504 を再現)。
+    if (
+      MOCK_MODE === "timeout-antarctic-asia-gm" &&
+      url.searchParams.get("map") === "antarctic-peninsula" &&
+      url.searchParams.get("region") === "Asia" &&
+      url.searchParams.get("tier") === "Grandmaster"
+    ) {
+      await respondAfter(10_000);
+    }
+    // 判定用 all-maps の1条件が初回だけ応答しない (不調時間帯の散発タイムアウト)。
+    if (
+      MOCK_MODE === "early-timeout-once" &&
+      urlAttempts === 1 &&
+      url.searchParams.get("map") === "all-maps" &&
+      url.searchParams.get("region") === "Europe" &&
+      url.searchParams.get("tier") === "Silver"
+    ) {
+      await respondAfter(10_000);
+    }
 
     if (MOCK_MODE === "timeout") {
       return await new Promise((_, reject) => {
@@ -1295,10 +1314,11 @@ if (MOCK_MODE) {
   // 未更新の早期判定: 前回分 (2098-12-31) を保存してから TEST_DATE を収集する。
   const EARLY_LIMIT = FILTERS_PER_INPUT_MAP * 2; // PC/all-maps 30 + PC/antarctic-peninsula 30
   const EARLY_CHECK_COUNT = FILTERS_PER_INPUT_MAP; // all-maps 分
-  async function seedPreviousSnapshot(outDir, mode = "valid-rq2") {
+  async function seedPreviousSnapshot(outDir, mode = "valid-rq2", { fetchTimeoutMs, envExtra = {} } = {}) {
     const seeded = runCollector(mode, outDir, {
       limit: EARLY_LIMIT,
-      envExtra: { STATS_DATE_OVERRIDE: "2098-12-31" },
+      fetchTimeoutMs,
+      envExtra: { STATS_DATE_OVERRIDE: "2098-12-31", ...envExtra },
     });
     assert.equal(seeded.status, 0, `${seeded.stdout}\n${seeded.stderr}`);
     await readFile(join(outDir, "2098-12-31.json"), "utf8");
@@ -1364,8 +1384,60 @@ if (MOCK_MODE) {
     }
   });
 
-  test("early unchanged check does not skip when the previous snapshot was partial", async () => {
-    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-early-partial-"));
+  test("early unchanged check accepts a previous snapshot whose only gaps are outside all-maps", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-early-partial-ok-"));
+    try {
+      // 前回: antarctic-peninsula/Asia/GM (QPでない低サンプル条件) だけ公式が応答せず欠損。
+      await seedPreviousSnapshot(outDir, "timeout-antarctic-asia-gm", { fetchTimeoutMs: 50 });
+      const previous = await readExpandedJson(join(outDir, "2098-12-31.json"));
+      assert.equal(previous.filterPlan.failedFilterCount, 1);
+      const result = runCollector("valid-rq2", outDir, {
+        limit: EARLY_LIMIT,
+        envExtra: { STATS_EARLY_SKIP_UNCHANGED: "1" },
+      });
+      assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+      assert.match(result.stdout, /all-maps 30 条件が 2098-12-31\.json と同一のため、残り 30 条件の取得を省略します/);
+      assert.equal(mockFetchCount(result), EARLY_CHECK_COUNT);
+      await assert.rejects(readFile(join(outDir, `${TEST_DATE}.json`), "utf8"), { code: "ENOENT" });
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  test("early unchanged check records the previous gaps in log-only mode", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-early-partial-log-"));
+    try {
+      await seedPreviousSnapshot(outDir, "timeout-antarctic-asia-gm", { fetchTimeoutMs: 50 });
+      const result = runCollector("timeout-antarctic-asia-gm", outDir, { limit: EARLY_LIMIT, fetchTimeoutMs: 50 });
+      assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+      assert.match(result.stdout, /未更新の早期判定: 同一 \(all-maps 30 条件が 2098-12-31\.json と一致。前回欠損 1 条件あり。記録のみ/);
+      // 同じ条件が今回も欠けるため、最終判定も同一 (重複排除) となり一致する。
+      assert.match(result.stdout, /早期判定の検証: 早期=同一 \/ 最終=同一 → 一致/);
+      assert.match(result.stdout, /失敗した条件：PC\/antarctic-peninsula\/ランク\/Asia\/Grandmaster/);
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  test("early unchanged check refuses a previous snapshot with gaps inside all-maps", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-early-partial-allmaps-"));
+    try {
+      // fetch-failed-with-cause は Asia/GM を全マップで失敗させるため、all-maps にも欠損が出る。
+      await seedPreviousSnapshot(outDir, "fetch-failed-with-cause");
+      const result = runCollector("valid-rq2", outDir, {
+        limit: EARLY_LIMIT,
+        envExtra: { STATS_EARLY_SKIP_UNCHANGED: "1" },
+      });
+      assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+      assert.match(result.stdout, /未更新の早期判定: 判定不可 \(前回の all-maps に欠損あり\)/);
+      assert.equal(mockFetchCount(result), EARLY_LIMIT);
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  test("early unchanged check refuses a previous snapshot whose counts do not add up", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-early-partial-mismatch-"));
     try {
       await seedPreviousSnapshot(outDir);
       const previousPath = join(outDir, "2098-12-31.json");
@@ -1377,8 +1449,74 @@ if (MOCK_MODE) {
         envExtra: { STATS_EARLY_SKIP_UNCHANGED: "1" },
       });
       assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
-      assert.match(result.stdout, /未更新の早期判定: 判定不可 \(前回が部分取得\)/);
+      assert.match(result.stdout, /未更新の早期判定: 判定不可 \(前回と取得範囲が異なる\)/);
       assert.equal(mockFetchCount(result), EARLY_LIMIT);
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  test("retries failed all-maps filters immediately so the early check can still judge", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-early-retry-"));
+    try {
+      await seedPreviousSnapshot(outDir);
+      const summaryPath = join(outDir, "summary.md");
+      const result = runCollector("early-timeout-once", outDir, {
+        limit: EARLY_LIMIT,
+        fetchTimeoutMs: 3000,
+        envExtra: {
+          STATS_PASS1_FETCH_TIMEOUT_MS: "50",
+          STATS_EARLY_SKIP_UNCHANGED: "1",
+          GITHUB_STEP_SUMMARY: summaryPath,
+        },
+      });
+      assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+      assert.match(result.stdout, /判定用 all-maps の取得失敗 1 件をその場で再試行します/);
+      assert.match(result.stdout, /PC\/all-maps\/ランク\/Europe\/Silver: 即時再試行成功/);
+      assert.match(result.stdout, /残り 30 条件の取得を省略します/);
+      assert.equal(mockFetchCount(result), EARLY_CHECK_COUNT + 1);
+      const summary = await readFile(summaryPath, "utf8");
+      assert.match(summary, /即時再試行で別途 1 件回復/);
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  test("early retry recovery is not retried again in pass 2 and keeps the total attempts", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-early-retry-full-"));
+    try {
+      await seedPreviousSnapshot(outDir);
+      const result = runCollector("early-timeout-once", outDir, {
+        limit: EARLY_LIMIT,
+        fetchTimeoutMs: 3000,
+        envExtra: { STATS_PASS1_FETCH_TIMEOUT_MS: "50" },
+      });
+      assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+      assert.match(result.stdout, /即時再試行成功/);
+      assert.doesNotMatch(result.stdout, /再試行:/);
+      assert.equal(mockFetchCount(result), EARLY_LIMIT + 1);
+      assert.match(result.stdout, /早期判定の検証: 早期=同一 \/ 最終=同一 → 一致/);
+      assert.match(result.stdout, /第1パスの失敗 → 第2パスで回復：0 → 0 \(判定用 all-maps の即時再試行で別途 1 件回復\)/);
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  test("does not retry all-maps immediately when there is no usable previous snapshot", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-early-retry-noprev-"));
+    try {
+      const result = runCollector("early-timeout-once", outDir, {
+        limit: EARLY_LIMIT,
+        fetchTimeoutMs: 3000,
+        envExtra: { STATS_PASS1_FETCH_TIMEOUT_MS: "50" },
+      });
+      assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+      assert.doesNotMatch(result.stdout, /即時再試行/);
+      assert.match(result.stdout, /Europe\/Silver: 再試行成功/);
+      assert.equal(mockFetchCount(result), EARLY_LIMIT + 1);
+      const payload = await readExpandedJson(join(outDir, `${TEST_DATE}.json`));
+      assert.equal(payload.filterPlan.capturedFilterCount, EARLY_LIMIT);
+      assert.equal(payload.collectionQuality.status, "complete");
     } finally {
       await rm(outDir, { recursive: true, force: true });
     }

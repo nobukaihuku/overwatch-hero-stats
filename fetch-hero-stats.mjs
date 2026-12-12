@@ -1072,6 +1072,10 @@ function isEarlyCheckFilter(filter) {
   return filter.map === "all-maps";
 }
 
+// 判定用 all-maps の即時再試行はこの件数まで。これを超える失敗は公式の不調時間帯とみなし、
+// 第2パスに任せて判定不可とする (不調中に15秒待ちを重ねないため)。
+const MAX_EARLY_CHECK_RETRIES = 10;
+
 function sameFilterPlanShape(previousPlan) {
   if (!previousPlan || typeof previousPlan !== "object") return false;
   const current = { inputs: INPUTS, maps: MAPS, regions: REGIONS, role: ROLE, modeTiers: MODE_TIERS };
@@ -1085,20 +1089,46 @@ function sameFilterPlanShape(previousPlan) {
   return JSON.stringify(canonicalizeValue(current)) === JSON.stringify(canonicalizeValue(previous));
 }
 
-// 省略してよいのは「前回が同じ構成・失敗なしの完全な取得で、all-maps が全条件一致した」ときだけ。
-// 前回に失敗フィルタがある場合は、全件取得すればより完全なデータを保存できるため省略しない。
-function checkUnchangedEarly({ earlyCheckFilters, snapshots, failures, previousPayload, previousPath, activeFilterCount }) {
-  const unavailable = (reason) => ({ verdict: "unavailable", reason, checked: earlyCheckFilters.length });
-  if (!previousPayload || !Array.isArray(previousPayload.snapshots)) return unavailable("前回スナップショットなし");
+// 省略してよいのは「前回が同じ構成・同じ取得範囲で、all-maps が全条件一致した」とき。
+// 前回の失敗フィルタは、失敗許容の範囲内かつ all-maps 以外に限り許容する (2026-12-13)。公式側が
+// 特定の低サンプル条件で 504 を返し続ける日 (12-11〜: Console/Asia/競技GM の一部マップ) は毎回
+// 同じ条件が欠けるため、完全取得を要求すると判定自体が一度も行えなかった。
+// 省略時は前回分が残るだけなので、当日なら取れたかもしれない前回の欠損条件を埋められない点だけが差となる。
+function previousEligibilityIssue({ previousPayload, activeFilterCount, maxFailures }) {
+  if (!previousPayload || !Array.isArray(previousPayload.snapshots)) return "前回スナップショットなし";
   const plan = previousPayload.filterPlan;
-  if (!sameFilterPlanShape(plan)) return unavailable("前回と収集構成が異なる");
-  if (
-    plan.capturedFilterCount !== activeFilterCount ||
-    plan.failedFilterCount !== 0 ||
-    (plan.quarantinedMapCount ?? 0) !== 0
-  ) {
-    return unavailable("前回が部分取得");
+  if (!sameFilterPlanShape(plan)) return "前回と収集構成が異なる";
+  if ((plan.quarantinedMapCount ?? 0) !== 0) return "前回にマップ隔離あり";
+  const previousFailedCount = Number.isSafeInteger(plan.failedFilterCount) ? plan.failedFilterCount : null;
+  if (previousFailedCount === null || plan.capturedFilterCount + previousFailedCount !== activeFilterCount) {
+    return "前回と取得範囲が異なる";
   }
+  if (previousFailedCount > maxFailures) return "前回の欠損が失敗許容を超える";
+  if (previousFailedCount > 0) {
+    const previousFailures = previousPayload.collectionQuality?.failedFilters;
+    if (!Array.isArray(previousFailures) || previousFailures.length !== previousFailedCount) {
+      return "前回の欠損内容が不明";
+    }
+    if (previousFailures.some((failure) => !failure?.filter || isEarlyCheckFilter(failure.filter))) {
+      return "前回の all-maps に欠損あり";
+    }
+  }
+  return null;
+}
+
+function checkUnchangedEarly({
+  earlyCheckFilters,
+  snapshots,
+  failures,
+  previousPayload,
+  previousPath,
+  activeFilterCount,
+  maxFailures,
+}) {
+  const unavailable = (reason) => ({ verdict: "unavailable", reason, checked: earlyCheckFilters.length });
+  const issue = previousEligibilityIssue({ previousPayload, activeFilterCount, maxFailures });
+  if (issue) return unavailable(issue);
+  const previousFailedCount = previousPayload.filterPlan.failedFilterCount;
   const failedKeys = new Set(failures.map((failure) => filterKey(failure.filter)));
   if (earlyCheckFilters.some((filter) => failedKeys.has(filterKey(filter)))) {
     return unavailable("判定用 all-maps の取得失敗あり");
@@ -1120,18 +1150,20 @@ function checkUnchangedEarly({ earlyCheckFilters, snapshots, failures, previousP
     checked: earlyCheckFilters.length,
     changed,
     previousFile: basename(previousPath),
+    previousFailedCount,
   };
 }
 
 function describeEarlyCheck(check, enabled) {
   if (!check) return "未実施";
   if (check.verdict === "unavailable") return `判定不可 (${check.reason})`;
+  const previousGap = check.previousFailedCount > 0 ? `。前回欠損 ${check.previousFailedCount} 条件あり` : "";
   if (check.verdict === "changed") {
-    return `変化あり (all-maps ${check.changed}/${check.checked} 条件が ${check.previousFile} と異なる)`;
+    return `変化あり (all-maps ${check.changed}/${check.checked} 条件が ${check.previousFile} と異なる${previousGap})`;
   }
   return enabled
-    ? `同一 (all-maps ${check.checked} 条件が ${check.previousFile} と一致)`
-    : `同一 (all-maps ${check.checked} 条件が ${check.previousFile} と一致。記録のみで全件取得を続けます` +
+    ? `同一 (all-maps ${check.checked} 条件が ${check.previousFile} と一致${previousGap})`
+    : `同一 (all-maps ${check.checked} 条件が ${check.previousFile} と一致${previousGap}。記録のみで全件取得を続けます` +
         "。STATS_EARLY_SKIP_UNCHANGED=1 なら省略)";
 }
 
@@ -1145,6 +1177,8 @@ const runStats = {
   timeouts: 0,
   pass1Failures: 0,
   pass2Recovered: 0,
+  earlyRetryRecovered: 0,
+  failedFilterLabels: null,
   snapshotCount: null,
   failedFilterCount: null,
   outcome: null,
@@ -1165,6 +1199,13 @@ const OUTCOME_LABELS = {
 
 function formatMinutes(ms) {
   return `${(ms / 60_000).toFixed(1)} 分`;
+}
+
+// 公式側の持続的な欠損 (特定条件で 504 など) を要約だけで気付けるよう、失敗条件を先頭5件まで示す。
+function formatFailedFilterLabels(labels) {
+  if (!Array.isArray(labels) || labels.length === 0) return "-";
+  const shown = labels.slice(0, 5).join(", ");
+  return labels.length > 5 ? `${shown} ほか ${labels.length - 5} 件` : shown;
 }
 
 function writeRunSummary() {
@@ -1193,8 +1234,13 @@ function writeRunSummary() {
       ],
       ["リクエスト数", String(runStats.requests)],
       ["タイムアウト", String(runStats.timeouts)],
-      ["第1パスの失敗 → 第2パスで回復", `${runStats.pass1Failures} → ${runStats.pass2Recovered}`],
+      [
+        "第1パスの失敗 → 第2パスで回復",
+        `${runStats.pass1Failures} → ${runStats.pass2Recovered}` +
+          (runStats.earlyRetryRecovered > 0 ? ` (判定用 all-maps の即時再試行で別途 ${runStats.earlyRetryRecovered} 件回復)` : ""),
+      ],
       ["最終的な失敗フィルタ", runStats.failedFilterCount == null ? "-" : String(runStats.failedFilterCount)],
+      ["失敗した条件", formatFailedFilterLabels(runStats.failedFilterLabels)],
       ["未更新の早期判定", `${early}${earlyVerification}`],
       [
         "設定",
@@ -1402,6 +1448,48 @@ async function main() {
       }
     }
     if (earlyCheckFilters.length > 0 && i === earlyCheckFilters.length - 1) {
+      // 判定用 all-maps が第1パスで少数だけ失敗した場合は、第2パスを待たずにここで再試行してから判定する
+      // (12-11 は不調日の散発タイムアウトで判定不可になった)。前回分が判定に使えるときだけ行う。
+      // 競技 rq が未確定の条件 (候補探査が必要) は従来どおり第2パスに任せる。即時再試行した分は第2パスの
+      // 試行を1回減らし、「初回1回 + 最大2回」の総試行数は変えない。回復した分は第2パスの対象から外す。
+      const previousUsable =
+        previousEligibilityIssue({ previousPayload, activeFilterCount: activeFilters.length, maxFailures }) === null;
+      const failedEarly = !previousUsable
+        ? []
+        : retryQueue.filter(
+            (failure) =>
+              isEarlyCheckFilter(failure.filter) &&
+              !(failure.filter.rq === CANONICAL_COMPETITIVE_RQ && officialCompetitiveRq === null)
+          );
+      if (failedEarly.length > 0 && failedEarly.length <= MAX_EARLY_CHECK_RETRIES) {
+        console.log(`\n判定用 all-maps の取得失敗 ${failedEarly.length} 件をその場で再試行します。`);
+        for (const failure of failedEarly) {
+          if (delayMs > 0) await waitForNextRequestSlot(delayMs);
+          const earlyLabel = filterLabel(failure.filter);
+          failure.earlyRetried = true;
+          try {
+            const result = await fetchFilterSnapshot(failure.filter, officialCompetitiveRq, {
+              attempts: 1,
+              delayMs,
+              timeoutMs: FETCH_TIMEOUT_MS,
+            });
+            officialCompetitiveRq = result.officialCompetitiveRq ?? officialCompetitiveRq;
+            failures.splice(failures.indexOf(failure), 1);
+            retryQueue.splice(retryQueue.indexOf(failure), 1);
+            snapshots.push(result.snapshot);
+            runStats.earlyRetryRecovered += 1;
+            console.log(`  ↻ ${earlyLabel}: 即時再試行成功 (${result.snapshot.heroCount} 件)`);
+          } catch (err) {
+            // ここでの失敗は致命的に扱わず、従来どおり第2パスで再試行する。
+            if (err?.officialCompetitiveRq) officialCompetitiveRq = err.officialCompetitiveRq;
+            failure.code = errorCodeOf(err);
+            failure.message = err?.message ?? String(err);
+            failure.url = err?.url ?? failure.url;
+            failure.attempts += err?.attempts ?? 1;
+            console.error(`  ✗ ${earlyLabel}: 即時再試行も失敗 — ${failure.message} (第2パスで再試行)`);
+          }
+        }
+      }
       const check = checkUnchangedEarly({
         earlyCheckFilters,
         snapshots,
@@ -1409,6 +1497,7 @@ async function main() {
         previousPayload,
         previousPath,
         activeFilterCount: activeFilters.length,
+        maxFailures,
       });
       runStats.earlyCheck = check;
       if (check.verdict === "same" && earlySkipEnabled && !dry) {
@@ -1445,7 +1534,7 @@ async function main() {
       let retryAfterMs = 0;
       try {
         const result = await fetchFilterSnapshot(failure.filter, officialCompetitiveRq, {
-          attempts: 2,
+          attempts: failure.earlyRetried ? 1 : 2,
           delayMs,
           resolveCompetitive: resolvingCompetitive,
           timeoutMs: FETCH_TIMEOUT_MS,
@@ -1630,6 +1719,7 @@ async function main() {
   };
   runStats.snapshotCount = snapshots.length;
   runStats.failedFilterCount = failures.length;
+  runStats.failedFilterLabels = failures.map((failure) => filterLabel(failure.filter));
 
   // 重複排除: 直近スナップショットと capturedAt 以外が同一なら保存しない。
   // --limit の部分取得は snapshots 件数や filterPlan.capturedFilterCount が変わるため、
