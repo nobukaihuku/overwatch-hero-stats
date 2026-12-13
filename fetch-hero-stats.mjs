@@ -1006,6 +1006,31 @@ function isSameExceptCapturedAt(payload, previousPayload) {
   }
 }
 
+// 数値だけの比較。両日にある条件のうちヒーロー値が異なる数と、片方にしかない条件の数を返す。
+// 当日の取得失敗 (公式の一時的な不調) による条件の有無の差は「数値の変化」と区別する。
+function compareSnapshotData(currentSnapshots, previousPayload) {
+  const previousByKey = new Map();
+  for (const snapshot of previousPayload?.snapshots ?? []) {
+    if (!snapshot?.filters || !snapshot?.heroes) continue;
+    previousByKey.set(filterKey(snapshot.filters), heroesSignature(snapshot.heroes));
+  }
+  const currentKeys = new Set();
+  let changed = 0;
+  let onlyCurrent = 0;
+  for (const snapshot of currentSnapshots) {
+    const key = filterKey(snapshot.filters);
+    currentKeys.add(key);
+    if (!previousByKey.has(key)) {
+      onlyCurrent += 1;
+    } else if (previousByKey.get(key) !== heroesSignature(snapshot.heroes)) {
+      changed += 1;
+    }
+  }
+  let onlyPrevious = 0;
+  for (const key of previousByKey.keys()) if (!currentKeys.has(key)) onlyPrevious += 1;
+  return { changed, onlyCurrent, onlyPrevious };
+}
+
 async function tryMidRunCompetitiveRqSwitch(filter, currentCompetitiveRq, delayMs, timeoutMs = FETCH_TIMEOUT_MS) {
   const alternateCandidates = OFFICIAL_COMPETITIVE_RQ_CANDIDATES.filter(
     (candidate) => candidate !== currentCompetitiveRq
@@ -1725,16 +1750,36 @@ async function main() {
   // --limit の部分取得は snapshots 件数や filterPlan.capturedFilterCount が変わるため、
   // フル取得の前日分と誤って同一視されることはない。
   const sameAsPrevious = Boolean(previousPath) && isSameExceptCapturedAt(payload, previousPayload);
+  // 数値の比較 (2026-12-13): 両日にある条件の数値がすべて同じで、今回だけにある条件も無いなら、
+  // 今回は前回より欠損が多いだけで新しい情報がない。従来は収集品質 (失敗条件) まで含めた完全一致しか
+  // 重複扱いしなかったため、12-13 は数値が 12-12 と同一なのに失敗が1件多いだけのファイルを保存していた。
+  // 取得範囲 (収集構成と対象条件数) が前回と同じときだけ適用し、--limit の部分取得は対象外。
+  const dataComparison =
+    previousPath && previousPayload ? compareSnapshotData(snapshots, previousPayload) : null;
+  const previousPlan = previousPayload?.filterPlan;
+  const sameCollectionRange =
+    Boolean(dataComparison) &&
+    sameFilterPlanShape(previousPlan) &&
+    previousPlan.capturedFilterCount + (previousPlan.failedFilterCount ?? 0) === activeFilters.length;
+  const noNewData =
+    sameCollectionRange && dataComparison.changed === 0 && dataComparison.onlyCurrent === 0;
   if (runStats.earlyCheck && runStats.earlyCheck.verdict !== "unavailable") {
-    runStats.earlyCheck.finalSame = sameAsPrevious;
+    // 早期判定が当てるべきは「数値が変わったか」。取得できた条件の違い (当日の失敗) は含めない。
+    const finalSame = Boolean(dataComparison) && dataComparison.changed === 0;
+    runStats.earlyCheck.finalSame = finalSame;
     const early = runStats.earlyCheck.verdict === "same";
+    const coverageNote =
+      finalSame && (dataComparison.onlyCurrent > 0 || dataComparison.onlyPrevious > 0)
+        ? ` (数値は同一。取得できた条件のみ差分: 今回のみ ${dataComparison.onlyCurrent} / 前回のみ ${dataComparison.onlyPrevious})`
+        : "";
     console.log(
-      `\n早期判定の検証: 早期=${early ? "同一" : "変化あり"} / 最終=${sameAsPrevious ? "同一" : "変化あり"} → ` +
-        (early === sameAsPrevious
+      `\n早期判定の検証: 早期=${early ? "同一" : "変化あり"} / 最終=${finalSame ? "同一" : "変化あり"} → ` +
+        (early === finalSame
           ? "一致"
           : early
-            ? "不一致 (早期省略していたら変化を取り逃していた)"
-            : "不一致 (省略できたが全件取得した。データ欠落はない)")
+            ? `不一致 (早期省略していたら変化を取り逃していた: ${dataComparison?.changed ?? "?"} 条件)`
+            : "不一致 (省略できたが全件取得した。データ欠落はない)") +
+        coverageNote
     );
   }
 
@@ -1755,6 +1800,15 @@ async function main() {
       `\n重複排除: ${basename(previousPath)} とデータ同一 (capturedAt のみ差分) のため保存をスキップします。`
     );
     runStats.outcome = "dedupe-skip";
+    return;
+  }
+  if (noNewData) {
+    console.log(
+      `\n重複排除: ${basename(previousPath)} と数値が同一で、今回取得できた条件は前回の範囲内` +
+        ` (前回のみ ${dataComparison.onlyPrevious} 条件) のため保存をスキップします。`
+    );
+    runStats.outcome = "dedupe-skip";
+    runStats.outcomeDetail = `数値は前回と同一。今回の欠損が ${dataComparison.onlyPrevious} 条件多いだけ`;
     return;
   }
 

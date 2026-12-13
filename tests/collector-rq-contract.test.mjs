@@ -1575,4 +1575,56 @@ if (MOCK_MODE) {
       await rm(outDir, { recursive: true, force: true });
     }
   });
+
+  // 数値が同一で当日だけ取得失敗が増えた日 (2026-12-13 実例) は、前回より情報が少ないので保存しない。
+  test("skips saving when values are identical and today only has extra gaps", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-dedupe-extra-gap-"));
+    try {
+      await seedPreviousSnapshot(outDir);
+      const summaryPath = join(outDir, "summary.md");
+      const result = runCollector("timeout-antarctic-asia-gm", outDir, {
+        limit: EARLY_LIMIT,
+        fetchTimeoutMs: 50,
+        envExtra: { GITHUB_STEP_SUMMARY: summaryPath },
+      });
+      assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+      assert.match(result.stdout, /重複排除: 2098-12-31\.json と数値が同一で、今回取得できた条件は前回の範囲内 \(前回のみ 1 条件\)/);
+      assert.match(result.stdout, /早期判定の検証: 早期=同一 \/ 最終=同一 → 一致 \(数値は同一。取得できた条件のみ差分: 今回のみ 0 \/ 前回のみ 1\)/);
+      await assert.rejects(readFile(join(outDir, `${TEST_DATE}.json`), "utf8"), { code: "ENOENT" });
+      const summary = await readFile(summaryPath, "utf8");
+      assert.match(summary, /前回と同一のため保存なし \(59 スナップショット \/ 数値は前回と同一。今回の欠損が 1 条件多いだけ\)/);
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  test("saves when values are identical but today fills a gap the previous snapshot had", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-dedupe-filled-gap-"));
+    try {
+      await seedPreviousSnapshot(outDir, "timeout-antarctic-asia-gm", { fetchTimeoutMs: 50 });
+      const result = runCollector("valid-rq2", outDir, { limit: EARLY_LIMIT });
+      assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+      assert.doesNotMatch(result.stdout, /重複排除/);
+      assert.match(result.stdout, /早期判定の検証: 早期=同一 \/ 最終=同一 → 一致 \(数値は同一。取得できた条件のみ差分: 今回のみ 1 \/ 前回のみ 0\)/);
+      const payload = await readExpandedJson(join(outDir, `${TEST_DATE}.json`));
+      assert.equal(payload.filterPlan.capturedFilterCount, EARLY_LIMIT);
+      assert.equal(payload.filterPlan.failedFilterCount, 0);
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  test("still saves a --limit run whose range differs from the previous snapshot", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-dedupe-limit-range-"));
+    try {
+      await seedPreviousSnapshot(outDir);
+      const result = runCollector("valid-rq2", outDir, { limit: EARLY_CHECK_COUNT });
+      assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+      assert.doesNotMatch(result.stdout, /重複排除/);
+      const payload = await readExpandedJson(join(outDir, `${TEST_DATE}.json`));
+      assert.equal(payload.filterPlan.capturedFilterCount, EARLY_CHECK_COUNT);
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
 }
