@@ -50,6 +50,7 @@ import { fileURLToPath } from "node:url";
 import {
   encodeSnapshotPayloadV2,
   expandSnapshotPayload,
+  mergeSnapshotIntoWebLatest,
   mergeSnapshotIntoWebSummary,
 } from "./hero-stats-format.mjs";
 
@@ -79,6 +80,12 @@ const WEB_SUMMARY_PATH = CONFIGURED_WEB_SUMMARY_PATH
   ? resolve(CONFIGURED_WEB_SUMMARY_PATH)
   : OUT_DIR === COLOCATED_OUT_DIR
     ? resolve(__dirname, "projections/web-summary.json")
+    : null;
+const CONFIGURED_WEB_LATEST_DIR = process.env.STATS_WEB_LATEST_DIR?.trim();
+const WEB_LATEST_DIR = CONFIGURED_WEB_LATEST_DIR
+  ? resolve(CONFIGURED_WEB_LATEST_DIR)
+  : OUT_DIR === COLOCATED_OUT_DIR
+    ? resolve(__dirname, "projections/web-latest")
     : null;
 
 const BASE = "https://overwatch.blizzard.com/ja-jp/rates/";
@@ -1846,6 +1853,40 @@ async function main() {
       rmSync(summaryTmp, { force: true });
       throw err;
     }
+  }
+
+  // WEB サイト用の 6 系統（3 地域 × 2 入力）最新＋前週比プロジェクションも差分更新する。
+  if (WEB_LATEST_DIR) {
+    const historyPath = resolve(WEB_LATEST_DIR, "history.json");
+    let existingHistory = null;
+    if (existsSync(historyPath)) {
+      try {
+        existingHistory = JSON.parse(readFileSync(historyPath, "utf8"));
+      } catch (err) {
+        console.warn(`⚠ 既存の ${basename(historyPath)} を読めなかったため新規再生成します: ${err.message}`);
+      }
+    }
+    const latestPack = mergeSnapshotIntoWebLatest(existingHistory, date, payload);
+    mkdirSync(WEB_LATEST_DIR, { recursive: true });
+    const writeLatestAtomic = (fileName, obj) => {
+      const target = resolve(WEB_LATEST_DIR, fileName);
+      const tmp = `${target}.tmp-${process.pid}-${Date.now()}`;
+      try {
+        writeFileSync(tmp, `${JSON.stringify(obj)}\n`, "utf8");
+        renameSync(tmp, target);
+      } catch (err) {
+        rmSync(tmp, { force: true });
+        throw err;
+      }
+    };
+    for (const [fileName, sliceData] of Object.entries(latestPack.files)) {
+      writeLatestAtomic(fileName, sliceData);
+    }
+    writeLatestAtomic("index.json", latestPack.index);
+    writeLatestAtomic("history.json", latestPack.history);
+    console.log(
+      `更新: ${WEB_LATEST_DIR} (6系統・${latestPack.index.latestDate} / 前週 ${latestPack.index.prevDate || "なし"})`
+    );
   }
 
   runStats.outcome = "saved";

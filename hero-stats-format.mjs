@@ -6,6 +6,8 @@ export const DEFAULT_SOURCE_BASE = "https://overwatch.blizzard.com/ja-jp/rates/"
 export const CANONICAL_WEB_REGION = "Asia";
 export const CANONICAL_WEB_RQ = "2";
 export const CANONICAL_WEB_INPUT = "PC";
+export const WEB_LATEST_INPUTS = ["PC", "Console"];
+export const WEB_LATEST_REGIONS = ["Asia", "Americas", "Europe"];
 export const CANONICAL_WEB_TIERS = [
   "All",
   "Bronze",
@@ -17,6 +19,10 @@ export const CANONICAL_WEB_TIERS = [
   "Master",
   "Grandmaster",
 ];
+
+export function webLatestSliceKey(input, region) {
+  return `${String(input).toLowerCase()}-${String(region).toLowerCase()}`;
+}
 
 export function normalizeHeroRate(value) {
   if (typeof value === "number") {
@@ -382,4 +388,258 @@ export function mergeSnapshotIntoWebSummary(existingSummary, date, rawPayload, o
 
   extracted.push(extractWebDayFromPayload(date, rawPayload));
   return buildWebSummaryFromExtracted(extracted, opts);
+}
+
+/**
+ * Extract all 6 slices (PC/Console x Asia/Americas/Europe) for competitive (rq=2)
+ * from a single daily snapshot payload (v1 or v2).
+ */
+export function extractWebLatestDayFromPayload(date, rawPayload) {
+  const expanded = expandSnapshotPayload(rawPayload);
+  if (!expanded || !Array.isArray(expanded.snapshots)) {
+    return { date, empty: true };
+  }
+  if (isDegenerateHeroStatsFile(expanded)) {
+    return { date, degenerate: true };
+  }
+
+  const slices = {};
+  for (const input of WEB_LATEST_INPUTS) {
+    for (const region of WEB_LATEST_REGIONS) {
+      slices[webLatestSliceKey(input, region)] = { allMaps: {}, maps: {} };
+    }
+  }
+
+  let matchedCount = 0;
+  for (const snap of expanded.snapshots) {
+    const f = snap?.filters;
+    if (
+      !f ||
+      f.rq !== CANONICAL_WEB_RQ ||
+      !WEB_LATEST_INPUTS.includes(f.input) ||
+      !WEB_LATEST_REGIONS.includes(f.region) ||
+      !CANONICAL_WEB_TIERS.includes(f.tier) ||
+      !f.map
+    ) {
+      continue;
+    }
+    const key = webLatestSliceKey(f.input, f.region);
+    const heroesMap = normalizeHeroesMap(snap.heroes);
+    if (f.map === "all-maps") {
+      slices[key].allMaps[f.tier] = heroesMap;
+    } else {
+      if (!slices[key].maps[f.tier]) slices[key].maps[f.tier] = {};
+      slices[key].maps[f.tier][f.map] = heroesMap;
+    }
+    matchedCount += 1;
+  }
+
+  if (matchedCount === 0) {
+    return { date, empty: true };
+  }
+
+  return {
+    date,
+    capturedAt: typeof expanded.capturedAt === "string" ? expanded.capturedAt : `${date}T00:00:00.000Z`,
+    slices,
+  };
+}
+
+function selectPrevWeekDate(sortedDates, latestDate) {
+  if (!latestDate || sortedDates.length < 2) return null;
+  const weekAgoDate = new Date(Date.parse(latestDate) - 7 * 86400000).toISOString().slice(0, 10);
+  for (let i = sortedDates.length - 2; i >= 0; i--) {
+    if (sortedDates[i] <= weekAgoDate) return sortedDates[i];
+  }
+  return sortedDates[sortedDates.length - 2];
+}
+
+function pruneHistoryDays(sortedHistoryDays, latestDate, maxDays = 14) {
+  if (sortedHistoryDays.length <= maxDays) return sortedHistoryDays;
+  const recent = sortedHistoryDays.slice(-maxDays);
+  const weekAgoDate = latestDate ? new Date(Date.parse(latestDate) - 7 * 86400000).toISOString().slice(0, 10) : "";
+  if (weekAgoDate && !recent.some((d) => d.date <= weekAgoDate)) {
+    const olderCandidate = [...sortedHistoryDays].reverse().find((d) => d.date <= weekAgoDate);
+    if (olderCandidate) {
+      return [olderCandidate, ...recent.slice(1)];
+    }
+  }
+  return recent;
+}
+
+/**
+ * Build 6 per-slice latest projections (latest full maps x tiers + prevWeek all-maps x tiers),
+ * an index manifest, and a compact rolling history file for incremental updates.
+ */
+export function buildWebLatestProjections(
+  extractedLatestDays,
+  { generatedAt = new Date().toISOString(), maxHistoryDays = 14 } = {}
+) {
+  const byDate = new Map();
+  for (const entry of extractedLatestDays) {
+    if (!entry?.date) continue;
+    if (entry.degenerate) {
+      byDate.delete(entry.date);
+    } else if (!entry.empty && entry.slices) {
+      byDate.set(entry.date, entry);
+    }
+  }
+
+  const sortedDays = [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
+  const latestDay = sortedDays.length > 0 ? sortedDays[sortedDays.length - 1] : null;
+  const latestDate = latestDay?.date ?? "";
+  const prevDate = selectPrevWeekDate(
+    sortedDays.map((d) => d.date),
+    latestDate
+  );
+  const prevDay = prevDate ? byDate.get(prevDate) ?? null : null;
+
+  const slugSet = new Set();
+  for (const day of sortedDays) {
+    for (const slice of Object.values(day.slices ?? {})) {
+      for (const heroesMap of Object.values(slice.allMaps ?? {})) {
+        for (const slug of Object.keys(heroesMap)) slugSet.add(slug);
+      }
+      if (day === latestDay) {
+        for (const tierMaps of Object.values(slice.maps ?? {})) {
+          for (const heroesMap of Object.values(tierMaps ?? {})) {
+            for (const slug of Object.keys(heroesMap)) slugSet.add(slug);
+          }
+        }
+      }
+    }
+  }
+  const heroSlugs = [...slugSet].sort();
+
+  const files = {};
+  const sliceMeta = [];
+  for (const input of WEB_LATEST_INPUTS) {
+    for (const region of WEB_LATEST_REGIONS) {
+      const key = webLatestSliceKey(input, region);
+      const latestSlice = latestDay?.slices?.[key] ?? { allMaps: {}, maps: {} };
+      const prevSlice = prevDay?.slices?.[key] ?? { allMaps: {} };
+
+      const mapSet = new Set(["all-maps"]);
+      const latestEncoded = {};
+      for (const tier of CANONICAL_WEB_TIERS) {
+        const tierObj = {};
+        if (latestSlice.allMaps?.[tier]) {
+          tierObj["all-maps"] = encodeHeroTable(latestSlice.allMaps[tier], heroSlugs);
+        }
+        const tierMaps = latestSlice.maps?.[tier] ?? {};
+        for (const mapSlug of Object.keys(tierMaps).sort()) {
+          mapSet.add(mapSlug);
+          tierObj[mapSlug] = encodeHeroTable(tierMaps[mapSlug], heroSlugs);
+        }
+        if (Object.keys(tierObj).length > 0) {
+          latestEncoded[tier] = tierObj;
+        }
+      }
+
+      const prevAllEncoded = {};
+      for (const tier of CANONICAL_WEB_TIERS) {
+        if (prevSlice.allMaps?.[tier]) {
+          prevAllEncoded[tier] = encodeHeroTable(prevSlice.allMaps[tier], heroSlugs);
+        }
+      }
+
+      const maps = ["all-maps", ...[...mapSet].filter((m) => m !== "all-maps").sort()];
+      files[`${key}.json`] = {
+        schemaVersion: 1,
+        generatedAt,
+        source: DEFAULT_SOURCE_BASE,
+        note: "Blizzard 公式データ (overwatch.blizzard.com/rates) をもとに作成。数値のみ使用。",
+        input,
+        region,
+        latestDate,
+        prevDate: prevDate ?? "",
+        tiers: [...CANONICAL_WEB_TIERS],
+        heroSlugs,
+        maps,
+        latest: latestEncoded,
+        prevAll: prevAllEncoded,
+      };
+      sliceMeta.push({
+        key,
+        file: `${key}.json`,
+        input,
+        region,
+        mapCount: Math.max(0, maps.length - 1),
+      });
+    }
+  }
+
+  const keptHistory = pruneHistoryDays(sortedDays, latestDate, maxHistoryDays);
+  const historyDaysEncoded = keptHistory.map((day) => {
+    const encodedSlices = {};
+    for (const input of WEB_LATEST_INPUTS) {
+      for (const region of WEB_LATEST_REGIONS) {
+        const key = webLatestSliceKey(input, region);
+        const allMaps = day.slices?.[key]?.allMaps ?? {};
+        const encodedAll = {};
+        for (const tier of CANONICAL_WEB_TIERS) {
+          if (allMaps[tier]) encodedAll[tier] = encodeHeroTable(allMaps[tier], heroSlugs);
+        }
+        encodedSlices[key] = encodedAll;
+      }
+    }
+    return {
+      date: day.date,
+      capturedAt: day.capturedAt,
+      slices: encodedSlices,
+    };
+  });
+
+  const history = {
+    schemaVersion: 1,
+    generatedAt,
+    tiers: [...CANONICAL_WEB_TIERS],
+    heroSlugs,
+    days: historyDaysEncoded,
+  };
+
+  const index = {
+    schemaVersion: 1,
+    generatedAt,
+    latestDate,
+    prevDate: prevDate ?? "",
+    inputs: [...WEB_LATEST_INPUTS],
+    regions: [...WEB_LATEST_REGIONS],
+    tiers: [...CANONICAL_WEB_TIERS],
+    slices: sliceMeta,
+  };
+
+  return { files, index, history };
+}
+
+/**
+ * Incrementally update web-latest 6-slice projections using rolling history + current daily snapshot.
+ */
+export function mergeSnapshotIntoWebLatest(existingHistory, date, rawPayload, opts = {}) {
+  const extracted = [];
+  if (existingHistory && existingHistory.schemaVersion === 1 && Array.isArray(existingHistory.days)) {
+    const prevSlugs = Array.isArray(existingHistory.heroSlugs) ? existingHistory.heroSlugs : [];
+    for (const day of existingHistory.days) {
+      if (!day?.date || day.date === date) continue;
+      const slices = {};
+      for (const input of WEB_LATEST_INPUTS) {
+        for (const region of WEB_LATEST_REGIONS) {
+          const key = webLatestSliceKey(input, region);
+          const allMaps = {};
+          const rawAll = day.slices?.[key] ?? {};
+          for (const tier of CANONICAL_WEB_TIERS) {
+            if (rawAll[tier]) allMaps[tier] = decodeHeroTable(rawAll[tier], prevSlugs);
+          }
+          slices[key] = { allMaps, maps: {} };
+        }
+      }
+      extracted.push({
+        date: day.date,
+        capturedAt: day.capturedAt ?? `${day.date}T00:00:00.000Z`,
+        slices,
+      });
+    }
+  }
+  extracted.push(extractWebLatestDayFromPayload(date, rawPayload));
+  return buildWebLatestProjections(extracted, opts);
 }

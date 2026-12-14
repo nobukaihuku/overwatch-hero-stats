@@ -6,10 +6,13 @@ import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
+  buildWebLatestProjections,
   buildWebSummaryFromExtracted,
   encodeSnapshotPayloadV2,
   expandSnapshotPayload,
   extractWebDayFromPayload,
+  extractWebLatestDayFromPayload,
+  mergeSnapshotIntoWebLatest,
   mergeSnapshotIntoWebSummary,
 } from "../hero-stats-format.mjs";
 
@@ -174,4 +177,53 @@ test("real 2026-12-11 snapshot encodes to v2 with >65% size reduction and exact 
   assert.deepEqual(expanded.snapshots[0].filters, v1.snapshots[0].filters);
   assert.deepEqual(expanded.snapshots[0].heroes, v1.snapshots[0].heroes);
   assert.deepEqual(expanded.snapshots.at(-1).heroes, v1.snapshots.at(-1).heroes);
+});
+
+test("6-slice web-latest projection builds PC/Console x Asia/Americas/Europe with 7-day prevAll and incremental parity", () => {
+  const mkMultiDay = (date, baseWin) => ({
+    capturedAt: `${date}T03:00:00.000Z`,
+    snapshots: [
+      {
+        filters: { input: "PC", map: "all-maps", region: "Asia", role: "All", rq: "2", tier: "All" },
+        heroes: { ana: { win: baseWin, pick: 10, ban: 1.5 } },
+      },
+      {
+        filters: { input: "Console", map: "all-maps", region: "Americas", role: "All", rq: "2", tier: "Diamond" },
+        heroes: { ana: { win: baseWin + 1.2, pick: 14, ban: 2.2 } },
+      },
+      {
+        filters: { input: "Console", map: "kings-row", region: "Americas", role: "All", rq: "2", tier: "Diamond" },
+        heroes: { ana: { win: baseWin + 3.4, pick: 19, ban: 3.1 } },
+      },
+    ],
+  });
+
+  const d1 = mkMultiDay("2026-12-01", 49.0);
+  const d2 = mkMultiDay("2026-12-05", 50.0);
+  const d3 = encodeSnapshotPayloadV2(mkMultiDay("2026-12-10", 51.5));
+  const fixedNow = { generatedAt: "2026-12-10T04:00:00.000Z" };
+
+  let pack = mergeSnapshotIntoWebLatest(null, "2026-12-01", d1, fixedNow);
+  pack = mergeSnapshotIntoWebLatest(pack.history, "2026-12-05", d2, fixedNow);
+  pack = mergeSnapshotIntoWebLatest(pack.history, "2026-12-10", d3, fixedNow);
+
+  const rebuilt = buildWebLatestProjections(
+    [
+      extractWebLatestDayFromPayload("2026-12-01", d1),
+      extractWebLatestDayFromPayload("2026-12-05", d2),
+      extractWebLatestDayFromPayload("2026-12-10", d3),
+    ],
+    fixedNow
+  );
+
+  assert.deepEqual(pack, rebuilt);
+  assert.equal(Object.keys(pack.files).length, 6);
+  assert.equal(pack.index.latestDate, "2026-12-10");
+  // 7 days before 2026-12-10 is 2026-12-03, so 2026-12-01 should be picked as prevDate
+  assert.equal(pack.index.prevDate, "2026-12-01");
+  const consoleAmericas = pack.files["console-americas.json"];
+  assert.equal(consoleAmericas.input, "Console");
+  assert.equal(consoleAmericas.region, "Americas");
+  assert.deepEqual(consoleAmericas.latest.Diamond["kings-row"][0], [54.9, 19, 3.1]);
+  assert.deepEqual(consoleAmericas.prevAll.Diamond[0], [50.2, 14, 2.2]);
 });

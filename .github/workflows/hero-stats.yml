@@ -110,6 +110,9 @@ jobs:
           if [ -f "projections/web-summary.json" ]; then
             git add -- projections/web-summary.json
           fi
+          if [ -d "projections/web-latest" ]; then
+            git add -- projections/web-latest
+          fi
           if git diff --staged --quiet; then
             echo "差分なし — コミットをスキップ"
             exit 0
