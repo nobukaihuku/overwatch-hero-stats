@@ -10,7 +10,7 @@
 
 ## Global Constraints
 
-- Operate only in `D:\codex\_inspected\overwatch-hero-stats`.
+- Operate only in this repository (`overwatch-hero-stats`).
 - Keep text files UTF-8.
 - Do not modify `web_overwatch`, Backend, articles, or images.
 - Preserve `snapshots[].filters.rq === "2"` for ranked snapshots.

@@ -5,7 +5,7 @@
 
 対象リポジトリ:
 1. **`overwatch-hero-stats`** (private・GitHub Actions で日次収集する本体) ← **修正の主対象**
-2. **`web_overwatch`** (攻略サイト本体・`D:\codex\_inspected\web_overwatch`) の `scripts/fetch-hero-stats.mjs` ← 同一スクリプトのミラー。**両方に同じ変更を入れる**
+2. **`web_overwatch`** (攻略サイト本体) の `scripts/fetch-hero-stats.mjs` ← 同一スクリプトのミラー。**両方に同じ変更を入れる**
 
 ---
 
