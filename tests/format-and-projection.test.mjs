@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
@@ -161,6 +161,53 @@ test("collector writes v2 snapshot and updates web-summary.json incrementally", 
     assert.ok(summary.heroSlugs.includes("ana"));
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("collector aborts before fetching when an existing projection cannot be merged", async () => {
+  const valid = JSON.stringify({ schemaVersion: 1, heroSlugs: [], days: [] });
+  const cases = [
+    { name: "broken summary", summary: "{", history: valid, error: /web-summary\.json を読み込めません/ },
+    { name: "unsupported summary", summary: '{"schemaVersion":9,"days":[]}', history: valid, error: /web-summary\.json の形式が不正です/ },
+    { name: "broken history", summary: valid, history: "{", error: /history\.json を読み込めません/ },
+    { name: "missing history", summary: valid, history: null, error: /history\.json がありません/ },
+  ];
+  for (const { name, summary, history, error } of cases) {
+    const dir = await mkdtemp(join(tmpdir(), "overwatch-stats-broken-projection-"));
+    try {
+      const outDir = join(dir, "hero-stats");
+      const latestDir = join(dir, "web-latest");
+      const summaryPath = join(dir, "web-summary.json");
+      await mkdir(outDir);
+      await mkdir(latestDir);
+      await writeFile(join(outDir, "2098-12-31.json"), '{"snapshots":[]}');
+      await writeFile(summaryPath, summary);
+      if (history !== null) await writeFile(join(latestDir, "history.json"), history);
+      const result = spawnSync(
+        process.execPath,
+        ["--import", pathToFileURL(CONTRACT_MOCK).href, COLLECTOR, "--limit=20", "--delay-ms=0"],
+        {
+          cwd: REPO_ROOT,
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            COLLECTOR_RQ_MOCK_MODE: "valid-rq2",
+            STATS_DATE_OVERRIDE: "2099-01-01",
+            STATS_OUT_DIR: outDir,
+            STATS_WEB_SUMMARY_PATH: summaryPath,
+            STATS_WEB_LATEST_DIR: latestDir,
+          },
+          timeout: 6000,
+        }
+      );
+      assert.equal(result.status, 1, `${name}\n${result.stdout}\n${result.stderr}`);
+      assert.match(result.stderr, error, name);
+      assert.doesNotMatch(result.stdout, /\[mock-fetch\]/, name);
+      assert.equal(await readFile(summaryPath, "utf8"), summary, name);
+      await assert.rejects(readFile(join(outDir, "2099-01-01.json")), { code: "ENOENT" }, name);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   }
 });
 

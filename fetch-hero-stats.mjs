@@ -413,7 +413,7 @@ async function fetchOfficialResponse(
       if (attempt >= attempts || (!retryableSelection && !retryableTransport)) throw err;
       if (delayMs > 0) {
         const backoffMs = Math.min(delayMs * attempt, Math.max(delayMs, 5000));
-        await sleep(Math.max(backoffMs, err.retryAfterMs ?? 0));
+        await sleep(Math.max(backoffMs, retryAfterUntil - Date.now()));
       }
     }
   }
@@ -481,13 +481,15 @@ function parseRetryAfterMs(headerValue) {
 // delayMs 待っていたため、実際の間隔は delayMs + 応答時間 (中央値約0.17秒) だった。開始基準でも
 // 「delayMs に1回以下」の上限は変わらず、1,920件で約5〜6分短縮できる。
 let lastRequestStartedAt = null;
+// HTTP 429/503 の Retry-After が明ける時刻 (応答受信時点から数える)。即時再試行やパスの切り替わりでも
+// 待機が失われないよう、呼び出し側で受け渡さずここで保持する。
+let retryAfterUntil = 0;
 
-// 次のリクエストを送ってよい時刻まで待つ。retryAfterMs (HTTP 429/503 の Retry-After) は
-// 応答受信時点 (= 今) から数える。
-function waitForNextRequestSlot(intervalMs, retryAfterMs = 0) {
+// 次のリクエストを送ってよい時刻まで待つ。
+function waitForNextRequestSlot(intervalMs) {
   const remainingIntervalMs =
     lastRequestStartedAt === null ? 0 : lastRequestStartedAt + intervalMs - Date.now();
-  const waitMs = Math.max(remainingIntervalMs, retryAfterMs, 0);
+  const waitMs = Math.max(remainingIntervalMs, retryAfterUntil - Date.now(), 0);
   return waitMs > 0 ? sleep(waitMs) : Promise.resolve();
 }
 
@@ -512,9 +514,8 @@ async function fetchJsonOnce(url, timeoutMs = FETCH_TIMEOUT_MS) {
           ? parseRetryAfterMs(res.headers?.get?.("retry-after"))
           : null;
       res.body?.cancel?.().catch(() => {});
-      const error = new Error(`HTTP ${res.status}`);
-      if (retryAfterMs !== null) error.retryAfterMs = retryAfterMs;
-      throw error;
+      if (retryAfterMs !== null) retryAfterUntil = Date.now() + retryAfterMs;
+      throw new Error(`HTTP ${res.status}`);
     }
     return await res.json();
   } catch (error) {
@@ -768,6 +769,27 @@ function readJsonFile(path) {
     console.warn(`⚠ 直前スナップショット ${basename(path)} を読み込めないため比較をスキップします: ${err.message}`);
     return null;
   }
+}
+
+// 差分更新の土台になる既存の集計を読む。読めないまま進むと過去の時系列を当日分だけで上書きするため中断する。
+function readExistingProjection(path, hasPreviousSnapshot) {
+  if (!path) return null;
+  const abort = (reason, cause) => {
+    throw new Error(
+      `集計 ${basename(path)} ${reason}。過去の履歴を失わないよう収集を中断します。` +
+        "全期間の日別 JSON を展開した状態で npm run stats:build-web-summary を実行し、再構築してください。",
+      { cause }
+    );
+  };
+  if (!existsSync(path)) return hasPreviousSnapshot ? abort("がありません") : null;
+  let projection;
+  try {
+    projection = JSON.parse(readFileSync(path, "utf8"));
+  } catch (err) {
+    abort("を読み込めません", err);
+  }
+  if (projection?.schemaVersion !== 1 || !Array.isArray(projection.days)) abort("の形式が不正です");
+  return projection;
 }
 
 function readPreviousHeroUniverse(previousPayload) {
@@ -1325,6 +1347,10 @@ async function main() {
   // 重複排除・前回比の品質チェック・未更新の早期判定で使う直前スナップショット。
   const previousPath = findLatestSnapshotPath(OUT_DIR, date);
   const previousPayload = readJsonFile(previousPath);
+  // 公式へのリクエストを始める前に確認する (--dry は集計を書き換えないため対象外)。
+  const historyPath = WEB_LATEST_DIR && resolve(WEB_LATEST_DIR, "history.json");
+  const existingSummary = dry ? null : readExistingProjection(WEB_SUMMARY_PATH, Boolean(previousPath));
+  const existingHistory = dry ? null : readExistingProjection(historyPath, Boolean(previousPath));
 
   // 失敗許容: 一部フィルタが失敗しても、割合が閾値以内なら「除外して保存」する。
   // (1,920件のライブ取得では単発の通信/パース差が起きやすく、1件でも中断だと丸ごと1日分を失うため。)
@@ -1373,7 +1399,6 @@ async function main() {
     const resolvingCompetitive = filter.rq === CANONICAL_COMPETITIVE_RQ && officialCompetitiveRq === null;
     const pass1Attempts = resolvingCompetitive && !competitiveProbeAttempted ? 3 : 1;
     if (resolvingCompetitive) competitiveProbeAttempted = true;
-    let retryAfterMs = 0;
     try {
       const result = await fetchFilterSnapshot(filter, officialCompetitiveRq, {
         attempts: pass1Attempts,
@@ -1391,7 +1416,6 @@ async function main() {
       snapshots.push(result.snapshot);
     } catch (err) {
       if (err.officialCompetitiveRq) officialCompetitiveRq = err.officialCompetitiveRq;
-      if (err.retryAfterMs) retryAfterMs = err.retryAfterMs;
       consecutiveTimeouts = err.isTimeout ? consecutiveTimeouts + 1 : 0;
       // 競技 rq 候補がすべて選択不一致で確定できない場合だけ即時中断。
       // missing-selected や通常フィルタの選択不一致は他の失敗と同様に第2パスで再試行し、
@@ -1544,7 +1568,7 @@ async function main() {
       console.log(`\n未更新の早期判定: ${describeEarlyCheck(check, earlySkipEnabled)}\n`);
     }
     // 礼儀: フィルタ間は前回リクエスト開始から delayMs 以上空ける
-    if (i < pass1Order.length - 1 && delayMs > 0) await waitForNextRequestSlot(delayMs, retryAfterMs);
+    if (i < pass1Order.length - 1 && delayMs > 0) await waitForNextRequestSlot(delayMs);
   }
   runStats.pass1EndedAt = Date.now();
   runStats.pass1Failures = retryQueue.length;
@@ -1563,7 +1587,6 @@ async function main() {
       // そのままだと rq=null を公式へ送ってしまい、必ず選択不一致で中断していた。
       const resolvingCompetitive =
         failure.filter.rq === CANONICAL_COMPETITIVE_RQ && officialCompetitiveRq === null;
-      let retryAfterMs = 0;
       try {
         const result = await fetchFilterSnapshot(failure.filter, officialCompetitiveRq, {
           attempts: failure.earlyRetried ? 1 : 2,
@@ -1584,7 +1607,6 @@ async function main() {
         console.log(`  ↻ ${label}: 再試行成功 (${result.snapshot.heroCount} 件)`);
       } catch (err) {
         if (err.officialCompetitiveRq) officialCompetitiveRq = err.officialCompetitiveRq;
-        if (err.retryAfterMs) retryAfterMs = err.retryAfterMs;
         if (
           err instanceof OfficialFilterSelectionError &&
           !(err instanceof OfficialFilterSelectionMissingError) &&
@@ -1657,7 +1679,7 @@ async function main() {
           console.error(`  ✗ ${label}: 再試行後も取得失敗 — ${failure.message}`);
         }
       }
-      if (i < retryQueue.length - 1 && delayMs > 0) await waitForNextRequestSlot(delayMs, retryAfterMs);
+      if (i < retryQueue.length - 1 && delayMs > 0) await waitForNextRequestSlot(delayMs);
     }
 
     // 第2パス中に公式 rq が切り替わった場合、切替直前に旧 rq で落ちた最大2件も新 rq で1回救済する。
@@ -1834,14 +1856,6 @@ async function main() {
   // WEB サイト用の軽量集約ファイル (projections/web-summary.json) も差分更新する。
   // sparse-checkout 配下に置かれるため、過去 JSON 全件を展開せずに最新日だけ追記・更新できる。
   if (WEB_SUMMARY_PATH) {
-    let existingSummary = null;
-    if (existsSync(WEB_SUMMARY_PATH)) {
-      try {
-        existingSummary = JSON.parse(readFileSync(WEB_SUMMARY_PATH, "utf8"));
-      } catch (err) {
-        console.warn(`⚠ 既存の ${basename(WEB_SUMMARY_PATH)} を読めなかったため新規再生成します: ${err.message}`);
-      }
-    }
     const nextSummary = mergeSnapshotIntoWebSummary(existingSummary, date, payload);
     mkdirSync(dirname(WEB_SUMMARY_PATH), { recursive: true });
     const summaryTmp = `${WEB_SUMMARY_PATH}.tmp-${process.pid}-${Date.now()}`;
@@ -1857,15 +1871,6 @@ async function main() {
 
   // WEB サイト用の 6 系統（3 地域 × 2 入力）最新＋前週比プロジェクションも差分更新する。
   if (WEB_LATEST_DIR) {
-    const historyPath = resolve(WEB_LATEST_DIR, "history.json");
-    let existingHistory = null;
-    if (existsSync(historyPath)) {
-      try {
-        existingHistory = JSON.parse(readFileSync(historyPath, "utf8"));
-      } catch (err) {
-        console.warn(`⚠ 既存の ${basename(historyPath)} を読めなかったため新規再生成します: ${err.message}`);
-      }
-    }
     const latestPack = mergeSnapshotIntoWebLatest(existingHistory, date, payload);
     mkdirSync(WEB_LATEST_DIR, { recursive: true });
     const writeLatestAtomic = (fileName, obj) => {

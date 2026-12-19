@@ -14,20 +14,20 @@
   - 出典は Blizzard 公式データ（`overwatch.blizzard.com/rates`）。数値のみ保存し、公式画像・ロゴは転載しない。
   - 勝率・ピック率・BAN 率は有限の `0〜100` のみ保存し、範囲外・不正・未提供値は `0` にせず `null` で保持する。
   - `hero-stats/YYYY-MM-DD.json` の過去 v1 ファイルは書き換えず、v1 / v2（`schemaVersion: 2`）両対応を維持する。
-- **公式 API への負荷配慮**: フル収集（`npm run stats:fetch`）はリクエスト数が多いため、ユーザーが明示的に指示した場合のみ実行する。通常確認は `npm test` や `--dry` / `--limit` を使う。
-- **GitHub Actions との競合注意**: `.github/workflows/hero-stats.yml` が 4 時間おきに `main` へ自動コミットする。push 前に `git fetch origin` で最新状態を確認し、必要なら取り込んでから送信する。
+- **公式 API への負荷配慮**: フル収集（`npm run stats:fetch`）はリクエスト数が多いため、ユーザーが明示的に指示した場合のみ実行する。通常確認は `npm test` や、`--dry` と `--limit` を両方付けた実行を使う（`--dry` でも通信は発生し、`--limit` だけではファイルを保存する）。
+- **GitHub Actions との競合注意**: `.github/workflows/hero-stats.yml` が 4 時間おきに起動し、当日（UTC）の収集が未成功なら収集して、保存するデータがあれば `main` へ自動コミットする（手動実行では選択したブランチへコミットする）。push 前に `git fetch origin` で最新状態を確認し、必要なら取り込んでから送信する。
 - テキストファイルは UTF-8 で保存する。既存テストや仕様の安全条件を弱めて通さない。
 
 ## 主なファイルとコマンド
 
 - `fetch-hero-stats.mjs`: 公式 rates 収集・重複排除・縮退検知・部分欠損処理
 - `hero-stats-format.mjs`: v1 / v2 形式の正規化・シリアライズ
-- `build-web-summary.mjs`: 軽量集約 `projections/web-summary.json` の生成
+- `build-web-summary.mjs`: 軽量集約 `projections/web-summary.json` と `projections/web-latest/` の生成
 - `.github/workflows/hero-stats.yml`: 日次自動収集ワークフロー
 
 ```powershell
 npm test                       # node --test tests/*.test.mjs（AGENTS.md 上限チェック含む）
-npm run stats:build-web-summary # projections/web-summary.json の再構築
+npm run stats:build-web-summary # projections/ の web-summary.json と web-latest/ の再構築
 node fetch-hero-stats.mjs --dry --limit=5 --delay-ms=0
 ```
 

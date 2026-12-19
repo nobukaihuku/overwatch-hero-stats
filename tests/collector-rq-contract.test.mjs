@@ -1175,6 +1175,21 @@ if (MOCK_MODE) {
     }
   });
 
+  test("honors Retry-After between the last pass 1 filter and pass 2", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-retry-after-pass2-"));
+    try {
+      const startedAt = Date.now();
+      // limit 3 では第1パスの最後が Bronze (429) になり、その直後に第2パスが始まる。
+      const result = runCollector("http-429-pass1-nonprobe", outDir, { limit: 3, delayMs: 5 });
+      const elapsedMs = Date.now() - startedAt;
+      assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+      assert.match(result.stdout, /Bronze: 再試行成功/);
+      assert.ok(elapsedMs >= 900, `expected pass 2 Retry-After wait >= 900ms, got ${elapsedMs}ms`);
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
   test("aborts early after 60 consecutive timeouts instead of hanging through the whole matrix", async () => {
     const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-consecutive-timeouts-"));
     try {
