@@ -1899,7 +1899,16 @@ async function main() {
   console.log(`\n保存: ${outPath} (${snapshots.length} スナップショット・v2形式)`);
 }
 
+// 公式データが前回と同じで保存しない日も、確認した日時を残す (サイトが「収集停止」と区別するため)。
+function writeLastCheck() {
+  if (!WEB_SUMMARY_PATH || !["saved", "dedupe-skip", "early-skip"].includes(runStats.outcome)) return;
+  const path = resolve(dirname(WEB_SUMMARY_PATH), "last-check.json");
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, `${JSON.stringify({ checkedAt: new Date(runStats.startedAt).toISOString() })}\n`, "utf8");
+}
+
 main()
+  .then(writeLastCheck)
   .catch((err) => {
     if (!(err instanceof CollectionAbortError)) console.error(err);
     runStats.outcome = err instanceof CollectionAbortError ? "aborted" : "error";

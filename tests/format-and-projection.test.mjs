@@ -164,6 +164,45 @@ test("collector writes v2 snapshot and updates web-summary.json incrementally", 
   }
 });
 
+test("collector records the check time even when unchanged data is not saved", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "overwatch-stats-last-check-"));
+  const outDir = join(dir, "hero-stats");
+  const checkPath = join(dir, "projections", "last-check.json");
+  const run = (date, mode, ...args) =>
+    spawnSync(
+      process.execPath,
+      ["--import", pathToFileURL(CONTRACT_MOCK).href, COLLECTOR, "--limit=20", "--delay-ms=0", ...args],
+      {
+        cwd: REPO_ROOT,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          COLLECTOR_RQ_MOCK_MODE: mode,
+          STATS_DATE_OVERRIDE: date,
+          STATS_OUT_DIR: outDir,
+          STATS_WEB_SUMMARY_PATH: join(dir, "projections", "web-summary.json"),
+        },
+        timeout: 6000,
+      }
+    );
+  try {
+    assert.equal(run("2099-01-01", "valid-rq2").status, 0);
+    await rm(checkPath);
+
+    assert.equal(run("2099-01-02", "valid-rq2", "--dry").status, 0);
+    assert.notEqual(run("2099-01-02", "fallback").status, 0);
+    await assert.rejects(readFile(checkPath), { code: "ENOENT" });
+
+    const same = run("2099-01-02", "valid-rq2");
+    assert.equal(same.status, 0, `${same.stdout}\n${same.stderr}`);
+    await assert.rejects(readFile(join(outDir, "2099-01-02.json")), { code: "ENOENT" });
+    const { checkedAt } = JSON.parse(await readFile(checkPath, "utf8"));
+    assert.ok(Math.abs(Date.now() - Date.parse(checkedAt)) < 60_000);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("collector aborts before fetching when an existing projection cannot be merged", async () => {
   const valid = JSON.stringify({ schemaVersion: 1, heroSlugs: [], days: [] });
   const cases = [

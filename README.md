@@ -100,6 +100,7 @@ v2(`schemaVersion: 2`)は同じ内容を配列に詰めたテキストの JSON �
 | `projections/web-latest/<input>-<region>.json` | PC / Console × Asia / Americas / Europe の 6 系統。競技の最新日の全マップ・全ティアと、比較用の過去 1 日分の `all-maps` |
 | `projections/web-latest/index.json` | 6 系統の一覧と、最新日・比較日 |
 | `projections/web-latest/history.json` | 差分更新に使う `all-maps` の履歴。保存日で数えて 14 日分 |
+| `projections/last-check.json` | 最後に収集が成功した日時(`checkedAt`)。数値が前回と同じで日別 JSON を保存しない日も更新する |
 
 - 比較日は最新日の 7 日以上前で最も新しい保存日。なければ直前の保存日を使う。
 - 縮退した過去の日は集約から除く。`web-summary.json` では `degradedDates` に日付を残す。

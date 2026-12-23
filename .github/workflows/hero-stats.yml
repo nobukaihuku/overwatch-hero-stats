@@ -104,11 +104,13 @@ jobs:
           done < <(git status --porcelain --untracked-files=all -- hero-stats \
             | sed -E 's/^.. //' \
             | grep -E '^hero-stats/[0-9]{4}-[0-9]{2}-[0-9]{2}\.json$' || true)
-          if [ "${#changed[@]}" -eq 0 ]; then
-            echo "差分なし — コミットをスキップ"
-            exit 0
+          if [ "${#changed[@]}" -gt 0 ]; then
+            git add --sparse -- "${changed[@]}"
           fi
-          git add --sparse -- "${changed[@]}"
+          # 数値が前回と同じ日も、確認した日時 (last-check.json) だけはコミットする。
+          if [ -f "projections/last-check.json" ]; then
+            git add -- projections/last-check.json
+          fi
           if [ -f "projections/web-summary.json" ]; then
             git add -- projections/web-summary.json
           fi
@@ -121,11 +123,11 @@ jobs:
           fi
           snapshot_file="$(git diff --staged --name-only -- hero-stats | sort | tail -n 1)"
           if [ -n "$snapshot_file" ]; then
-            snapshot_date="$(basename "${snapshot_file%.json}")"
+            message="hero stats snapshot $(basename "${snapshot_file%.json}")"
           else
-            snapshot_date="$(date -u +%Y-%m-%d)"
+            message="no data change, checked $(date -u +%Y-%m-%d)"
           fi
-          git commit -m "chore(stats): hero stats snapshot ${snapshot_date}"
+          git commit -m "chore(stats): ${message}"
           # schedule は main、workflow_dispatch は選択された ref へ戻す。
           # 収集中の同一ブランチへのpush競合は、rebaseを中断・復旧して最大3回リトライする。
           branch="${GITHUB_REF_NAME:?GITHUB_REF_NAME is required}"
