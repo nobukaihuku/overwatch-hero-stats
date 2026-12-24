@@ -33,6 +33,7 @@ const METRIC_CASES = [
 
 if (MOCK_MODE) {
   let requestCount = 0;
+  let probeFailedOnce = false;
   const missingSelectionSeen = new Set();
   const mismatchSeen = new Set();
   const requestsByUrl = new Map();
@@ -96,12 +97,17 @@ if (MOCK_MODE) {
 
     const supportedRankedRq = MOCK_MODE === "valid-rq1" || MOCK_MODE.includes("probe-rq1")
       ? "1"
-      : MOCK_MODE === "mid-run-rq-flip" || MOCK_MODE === "mid-run-rq-flip-with-tier-reset"
+      : MOCK_MODE.startsWith("mid-run-rq-flip")
         ? (requestCount <= 10 ? "2" : "1")
-        : MOCK_MODE === "pass2-rq-flip"
+        : MOCK_MODE.startsWith("pass2-rq-flip")
           ? (requestCount <= 100 ? "2" : "1")
           : ["fallback", "timeout"].includes(MOCK_MODE) ? null : "2";
     const isRanked = officialRq === supportedRankedRq;
+    // 途中切替の再探査 (rq=1 への最初のリクエスト) だけが一時的に失敗する。
+    if (MOCK_MODE.endsWith("-probe-504") && officialRq === "1" && !probeFailedOnce) {
+      probeFailedOnce = true;
+      return new Response("gateway timeout", { status: 504 });
+    }
     const tierIndex = Math.max(0, TIERS.indexOf(url.searchParams.get("tier")));
     const selected = Object.fromEntries(AXES.map((axis) => [axis, url.searchParams.get(axis)]));
 
@@ -154,7 +160,7 @@ if (MOCK_MODE) {
       throw new TypeError("fetch failed", { cause });
     }
     if (
-      MOCK_MODE === "pass2-rq-flip" &&
+      MOCK_MODE.startsWith("pass2-rq-flip") &&
       requestCount <= 100 &&
       officialRq !== "0" &&
       url.searchParams.get("map") === "antarctic-peninsula" &&
@@ -176,13 +182,16 @@ if (MOCK_MODE) {
       selected.rq = "0";
     }
     const missingWholeMap =
-      MOCK_MODE === "missing-map" && ["Asia", "Europe"].includes(url.searchParams.get("region"));
+      MOCK_MODE === "missing-all-maps" && ["Asia", "Europe"].includes(url.searchParams.get("region"));
+    const missingSingleMap =
+      MOCK_MODE === "missing-map" && isRanked && url.searchParams.get("map") === "antarctic-peninsula" &&
+      ["Asia", "Europe"].includes(url.searchParams.get("region"));
     const missingGrandmaster =
       url.searchParams.get("tier") === "Grandmaster" &&
       ((MOCK_MODE === "missing-selected-once" && url.searchParams.get("region") === "Asia" && !missingSelectionSeen.has(targetKey)) ||
         (MOCK_MODE === "missing-selected-persistent" && url.searchParams.get("region") === "Asia") ||
         (MOCK_MODE === "missing-selected-axis" && ["Asia", "Europe"].includes(url.searchParams.get("region"))));
-    const missingSelectionTarget =
+    const missingSelectionTarget = missingSingleMap ||
       isRanked && url.searchParams.get("map") === "all-maps" && (
         missingWholeMap ||
         missingGrandmaster ||
@@ -635,8 +644,20 @@ if (MOCK_MODE) {
       assert.equal(payload.filterPlan.capturedFilterCount, limit - FILTERS_PER_INPUT_MAP);
       assert.equal(payload.filterPlan.failedFilterCount, FILTERS_PER_INPUT_MAP);
       assert.equal(payload.filterPlan.quarantinedMapCount, 1);
-      assert.equal(payload.collectionQuality.quarantinedMaps[0].map, "all-maps");
-      assert.ok(payload.snapshots.every((snapshot) => snapshot.filters.map !== "all-maps"));
+      assert.equal(payload.collectionQuality.quarantinedMaps[0].map, "antarctic-peninsula");
+      assert.ok(payload.snapshots.every((snapshot) => snapshot.filters.map !== "antarctic-peninsula"));
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  test("aborts instead of saving a snapshot without all-maps", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-all-maps-incomplete-"));
+    try {
+      const result = runCollector("missing-all-maps", outDir, { limit: FILTERS_PER_INPUT_MAP * 20 });
+      assert.equal(result.status, 1, `${result.stdout}\n${result.stderr}`);
+      assert.match(result.stderr, /all-maps の取得率が品質基準未満です \(取得 12\/30\)/);
+      await assert.rejects(readFile(join(outDir, `${TEST_DATE}.json`), "utf8"), { code: "ENOENT" });
     } finally {
       await rm(outDir, { recursive: true, force: true });
     }
@@ -1162,6 +1183,22 @@ if (MOCK_MODE) {
     }
   });
 
+  for (const [mode, limit] of [["mid-run-rq-flip-probe-504", 60], ["pass2-rq-flip-probe-504", 100]]) {
+    test(`re-probes the competitive rq after a transient probe failure (${mode})`, async () => {
+      const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-rq-probe-504-"));
+      try {
+        const result = runCollector(mode, outDir, { limit });
+        assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+        assert.match(result.stdout, /公式競技モードの途中切替を検知: rq=2 → rq=1/);
+        const payload = await readExpandedJson(join(outDir, `${TEST_DATE}.json`));
+        assert.equal(payload.filterPlan.capturedFilterCount, limit);
+        assert.equal(payload.filterPlan.failedFilterCount, 0);
+      } finally {
+        await rm(outDir, { recursive: true, force: true });
+      }
+    });
+  }
+
   test("honors Retry-After between pass 1 non-probe filters", async () => {
     const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-retry-after-pass1-"));
     try {
@@ -1624,6 +1661,31 @@ if (MOCK_MODE) {
       const payload = await readExpandedJson(join(outDir, `${TEST_DATE}.json`));
       assert.equal(payload.filterPlan.capturedFilterCount, EARLY_LIMIT);
       assert.equal(payload.filterPlan.failedFilterCount, 0);
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  test("same-day rerun overwrites only when it adds filters or values changed", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "overwatch-stats-same-day-rerun-"));
+    const outPath = join(outDir, `${TEST_DATE}.json`);
+    const rerun = async (mode) => {
+      const result = runCollector(mode, outDir, { limit: EARLY_LIMIT, fetchTimeoutMs: mode.startsWith("timeout-") ? 50 : undefined });
+      assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+      return { stdout: result.stdout, text: await readFile(outPath, "utf8"), payload: await readExpandedJson(outPath) };
+    };
+    try {
+      const gapped = await rerun("timeout-antarctic-asia-gm");
+      assert.equal(gapped.payload.snapshots.length, EARLY_LIMIT - 1);
+      const filled = await rerun("valid-rq2");
+      assert.equal(filled.payload.snapshots.length, EARLY_LIMIT);
+      const kept = await rerun("timeout-antarctic-asia-gm");
+      assert.match(kept.stdout, /重複排除: 保存済みの 2099-01-01\.json と数値が同一.*上書きしません/);
+      assert.equal(kept.text, filled.text);
+      // QP の BAN率が 0 から null に変わるため、数値の変化として上書きする。
+      const changed = await rerun("dry-null-ban");
+      assert.doesNotMatch(changed.stdout, /重複排除/);
+      assert.notEqual(changed.text, filled.text);
     } finally {
       await rm(outDir, { recursive: true, force: true });
     }

@@ -20,7 +20,7 @@
 //   データrepo側は STATS_OUT_DIR=hero-stats を渡してこのスクリプトを再利用する。
 //   サイトrepoでは src/data/hero-stats/ は gitignore 済み。ローカルで本スクリプトを直接
 //   実行すると、その gitignore 済みディレクトリに書き出す(手動確認・アドホック取得用)。
-//   同日再実行は上書き (冪等)。
+//   同日再実行は、数値が変わったか、取得できた条件が増えたときだけ上書きする。
 //
 // 重複排除(2026-07-12): Blizzard の rates は毎日は更新されないため、直近の既存スナップショット
 //   とデータが完全一致する日 (capturedAt のみ差分) は保存しない(同一データ約4MB/日の肥大化防止)。
@@ -705,6 +705,15 @@ function quarantineIncompleteMaps(activeFilters, snapshots, failures) {
     return { activeFilters, snapshots, quarantinedMaps: [] };
   }
 
+  // all-maps は集約ファイルの本体。隔離すると正常な系統の分まで空のまま保存されるため、中断して次の起動に任せる。
+  if (quarantined.has("all-maps")) {
+    const { captured, expected } = quarantined.get("all-maps");
+    console.error(
+      `\nall-maps の取得率が品質基準未満です (取得 ${captured}/${expected})。全マップ合計を欠いたまま保存しないよう中断します。`
+    );
+    throw new CollectionAbortError("all-maps coverage check failed");
+  }
+
   const quarantinedNames = new Set(quarantined.keys());
   const existingFailures = new Set(failures.map((failure) => filterKey(failure.filter)));
   for (const filter of activeFilters) {
@@ -761,12 +770,12 @@ function readJsonFile(path) {
   try {
     const parsed = JSON.parse(readFileSync(path, "utf8"));
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      console.warn(`⚠ 直前スナップショット ${basename(path)} の形式が不正なため比較をスキップします。`);
+      console.warn(`⚠ スナップショット ${basename(path)} の形式が不正なため比較をスキップします。`);
       return null;
     }
     return expandSnapshotPayload(parsed);
   } catch (err) {
-    console.warn(`⚠ 直前スナップショット ${basename(path)} を読み込めないため比較をスキップします: ${err.message}`);
+    console.warn(`⚠ スナップショット ${basename(path)} を読み込めないため比較をスキップします: ${err.message}`);
     return null;
   }
 }
@@ -1067,6 +1076,8 @@ async function tryMidRunCompetitiveRqSwitch(filter, currentCompetitiveRq, delayM
   let extraAttempts = 0;
   let confirmedRq = null;
   let confirmedError = null;
+  // 別候補が選択不一致で明確に拒否されたか。504 などの一時的な失敗では拒否とみなさず、次の不一致で再探査する。
+  let rejected = true;
   for (const candidate of alternateCandidates) {
     if (delayMs > 0) await waitForNextRequestSlot(delayMs);
     try {
@@ -1098,12 +1109,14 @@ async function tryMidRunCompetitiveRqSwitch(filter, currentCompetitiveRq, delayM
         confirmedError = altErr;
         break;
       }
+      if (!(altErr instanceof OfficialFilterSelectionMismatchError)) rejected = false;
     }
   }
   return {
     switched: false,
     officialCompetitiveRq: confirmedRq,
     confirmedError,
+    rejected,
     extraAttempts,
     snapshot: null,
   };
@@ -1141,6 +1154,12 @@ function sameFilterPlanShape(previousPlan) {
     modeTiers: previousPlan.modeTiers,
   };
   return JSON.stringify(canonicalizeValue(current)) === JSON.stringify(canonicalizeValue(previous));
+}
+
+// 収集構成と対象条件数が同じか (--limit の部分取得と全件取得を比べないため)。
+function hasSameCollectionRange(otherPayload, activeFilterCount) {
+  const plan = otherPayload?.filterPlan;
+  return sameFilterPlanShape(plan) && plan.capturedFilterCount + (plan.failedFilterCount ?? 0) === activeFilterCount;
 }
 
 // 省略してよいのは「前回が同じ構成・同じ取得範囲で、all-maps が全条件一致した」とき。
@@ -1467,7 +1486,7 @@ async function main() {
           consecutiveRqOnlyMismatches = 0;
           midRunReprobeExhausted = false;
           effectiveErr = probe.confirmedError;
-        } else {
+        } else if (probe.rejected) {
           midRunReprobeExhausted = true;
         }
       }
@@ -1662,7 +1681,7 @@ async function main() {
             pass2ExtraRetries.push(...pass2TransitionFailures);
             pass2TransitionFailures = [];
             effectiveErr = probe.confirmedError;
-          } else {
+          } else if (probe.rejected) {
             pass2ReprobeExhausted = true;
             pass2TransitionFailures = [];
           }
@@ -1682,7 +1701,7 @@ async function main() {
       if (i < retryQueue.length - 1 && delayMs > 0) await waitForNextRequestSlot(delayMs);
     }
 
-    // 第2パス中に公式 rq が切り替わった場合、切替直前に旧 rq で落ちた最大2件も新 rq で1回救済する。
+    // 第2パス中に公式 rq が切り替わった場合、切替が確定する前に旧 rq で落ちた分も新 rq で1回救済する。
     for (let i = 0; i < pass2ExtraRetries.length; i++) {
       const failure = pass2ExtraRetries[i];
       if (!failures.includes(failure)) continue;
@@ -1785,13 +1804,11 @@ async function main() {
   // 取得範囲 (収集構成と対象条件数) が前回と同じときだけ適用し、--limit の部分取得は対象外。
   const dataComparison =
     previousPath && previousPayload ? compareSnapshotData(snapshots, previousPayload) : null;
-  const previousPlan = previousPayload?.filterPlan;
-  const sameCollectionRange =
-    Boolean(dataComparison) &&
-    sameFilterPlanShape(previousPlan) &&
-    previousPlan.capturedFilterCount + (previousPlan.failedFilterCount ?? 0) === activeFilters.length;
   const noNewData =
-    sameCollectionRange && dataComparison.changed === 0 && dataComparison.onlyCurrent === 0;
+    Boolean(dataComparison) &&
+    hasSameCollectionRange(previousPayload, activeFilters.length) &&
+    dataComparison.changed === 0 &&
+    dataComparison.onlyCurrent === 0;
   if (runStats.earlyCheck && runStats.earlyCheck.verdict !== "unavailable") {
     // 早期判定が当てるべきは「数値が変わったか」。取得できた条件の違い (当日の失敗) は含めない。
     const finalSame = Boolean(dataComparison) && dataComparison.changed === 0;
@@ -1841,8 +1858,23 @@ async function main() {
     return;
   }
 
-  mkdirSync(OUT_DIR, { recursive: true });
   const outPath = resolve(OUT_DIR, `${date}.json`);
+  // 同日の再実行: 数値が保存済みの当日分と同じなら、取得できた条件が増えたときだけ上書きする。
+  const savedToday = existsSync(outPath) ? readJsonFile(outPath) : null;
+  if (hasSameCollectionRange(savedToday, activeFilters.length)) {
+    const { changed, onlyCurrent, onlyPrevious } = compareSnapshotData(snapshots, savedToday);
+    if (changed === 0 && onlyCurrent <= onlyPrevious) {
+      console.log(
+        `\n重複排除: 保存済みの ${basename(outPath)} と数値が同一で、取得できた条件も増えていない` +
+          ` (今回のみ ${onlyCurrent} / 保存済みのみ ${onlyPrevious} 条件) ため上書きしません。`
+      );
+      runStats.outcome = "dedupe-skip";
+      runStats.outcomeDetail = "当日の保存済みデータを維持";
+      return;
+    }
+  }
+
+  mkdirSync(OUT_DIR, { recursive: true });
   const tmpPath = resolve(OUT_DIR, `.${date}.json.tmp-${process.pid}-${Date.now()}`);
   const encodedPayload = encodeSnapshotPayloadV2(payload);
   try {
