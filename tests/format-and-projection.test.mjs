@@ -250,6 +250,51 @@ test("collector aborts before fetching when an existing projection cannot be mer
   }
 });
 
+test("full rebuild keeps per-map data of the newest valid day even when a degenerate day follows", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "overwatch-stats-rebuild-"));
+  try {
+    const mkDay = (date, win, ban) => {
+      const heroes = { ana: { win, pick: 10, ban } };
+      const filters = { input: "PC", region: "Asia", role: "All", rq: "2", tier: "All" };
+      return {
+        capturedAt: `${date}T03:00:00.000Z`,
+        snapshots: ["all-maps", "kings-row"].map((map) => ({ filters: { ...filters, map }, heroes })),
+      };
+    };
+    const days = [["2026-12-01", 49, 1], ["2026-12-02", 50, 1], ["2026-12-03", 60, 0]].map(
+      ([date, win, ban]) => [date, mkDay(date, win, ban)]
+    );
+    const outDir = join(dir, "hero-stats");
+    const latestDir = join(dir, "web-latest");
+    await mkdir(outDir);
+    for (const [date, day] of days) await writeFile(join(outDir, `${date}.json`), JSON.stringify(day));
+    const result = spawnSync(process.execPath, [resolve(REPO_ROOT, "build-web-summary.mjs")], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        STATS_OUT_DIR: outDir,
+        STATS_WEB_SUMMARY_PATH: join(dir, "web-summary.json"),
+        STATS_WEB_LATEST_DIR: latestDir,
+      },
+      timeout: 6000,
+    });
+    assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+
+    const readLatest = async (name) => JSON.parse(await readFile(join(latestDir, name), "utf8"));
+    const slice = await readLatest("pc-asia.json");
+    const expected = buildWebLatestProjections(
+      days.map(([date, day]) => extractWebLatestDayFromPayload(date, day)),
+      { generatedAt: slice.generatedAt }
+    );
+    assert.equal(slice.latestDate, "2026-12-02");
+    assert.deepEqual(slice.latest.All["kings-row"], [[50, 10, 1]]);
+    for (const [name, file] of Object.entries(expected.files)) assert.deepEqual(await readLatest(name), file, name);
+    assert.deepEqual(await readLatest("history.json"), expected.history);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("real 2026-12-11 snapshot encodes to v2 with >65% size reduction and exact round-trip", async () => {
   const realPath = resolve(REPO_ROOT, "hero-stats/2026-12-11.json");
   const rawText = await readFile(realPath, "utf8");

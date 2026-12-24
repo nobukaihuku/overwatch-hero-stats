@@ -40,11 +40,18 @@ const files = readdirSync(STATS_DIR)
 
 const extracted = [];
 const extractedLatest = [];
+let newestValid = null;
 for (const name of files) {
   const date = name.slice(0, 10);
   const raw = JSON.parse(readFileSync(resolve(STATS_DIR, name), "utf8"));
   extracted.push(extractWebDayFromPayload(date, raw));
-  extractedLatest.push(extractWebLatestDayFromPayload(date, raw));
+  const latest = extractWebLatestDayFromPayload(date, raw);
+  extractedLatest.push(latest);
+  if (latest.slices) {
+    // 個別マップを出力に使うのは最新の有効日だけ。古い日の分はメモリに残さない。
+    for (const slice of Object.values(newestValid?.slices ?? {})) slice.maps = {};
+    newestValid = latest;
+  }
 }
 
 const generatedAt = new Date().toISOString();
